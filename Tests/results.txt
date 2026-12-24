@@ -1,0 +1,144 @@
+Luma 2.4.0 (9) · DLNA 原画投屏与连续进度条
+
+Tests/run.sh 通过 102 项原有检查和 6 组投屏测试。独立执行 go test -race ./... 通过。
+模拟接收端验证了 SSDP 响应去重、地址限制、设备描述解析、播放、暂停、定位、切回本机、
+取消共享和避免误停其他来源。4K HEVC 10-bit PQ 样片 15,954,353 字节与传输结果一致，
+并发区间读取、尾部读取及越界响应均通过。测试版与正式版中的 LumaCast 文件一致。
+普通窗口和最小窗口已核对播放条。Preview/投屏.png 使用模拟电视。
+尚未连接实体电视。局域网吞吐、电视解码及 HDR 显示效果未实测。
+本机集成测试在长按倍速恢复时出现过 mpv 音画同步警告。窗口被遮挡时 4K 片段丢帧数不稳定，
+两轮分别新增 0 和 89 帧。用 --check-visible 单独验证时，首次应用未激活，播放时钟没有前进，
+检查失败。随后两次应用已激活且窗口可见，各播放 4 秒，均新增 0 帧丢帧。此项检查针对本机渲染。
+
+Luma 2.4.0 · 界面与动效
+102 项集成检查通过。鼠标位置、焦点及全屏切换通知由测试模拟。
+
+与 2.3.0 同条件交替各跑三次，窗口可见，取中位数，3000 个虚拟文件。
+
+项目                              2.3.0      2.4.0
+播放（显示控制条）CPU             20.6%      21.0%
+播放（隐藏控制条）CPU             17.9%      18.1%
+首页 CPU                          7.0%       7.0%
+打开片库最长停顿                  163 ms     171 ms
+搜索输入最长停顿                  100 ms     90 ms
+搜索输入总 CPU 时间               636 ms     793 ms
+
+以下为 2.3.0 发布时的记录，窗口遮挡情况不同，不能与上表直接比较。
+
+性能对比：两版均以 -O 编译，交替各跑三次取中位数，3000 个虚拟文件。
+同一台机器有其他程序运行，窗口是否被遮挡也会影响播放占用，数值仅供比较。
+
+项目                              2.2.0      2.3.0
+首页 CPU                          19.3%      7.0%
+首页最长主线程停顿                122 ms     77 ms
+播放（显示控制条）CPU             16.6%      9.2%
+播放（隐藏控制条）CPU             8.4%       6.2%
+打开片库最长停顿                  146 ms     106 ms
+片库页单次数据计算                30 ms      7 ms
+单次收藏或进度修改（主线程）      13 ms      0.3 ms
+搜索输入最长停顿                  137 ms     121 ms
+搜索输入总 CPU 时间               420 ms     523 ms（封面改在后台解码）
+4K 缩略图                         177 ms     128 ms
+
+PASS library allows display sleep
+PASS bundled shorts
+PASS library window buttons visible
+PASS season folder fallback
+PASS Chinese season and episode
+PASS folder hints, alternate names and specials
+PASS years and resolution are not episodes
+PASS all includes single and series
+PASS natural episode order
+PASS resume and totals
+PASS advance after watched episode
+PASS favorite retains series context
+PASS individual favorites
+PASS last played uses all episodes
+PASS reverse episode count
+PASS watch status filter
+PASS episode filename search
+PASS file search
+PASS folder filter
+PASS legacy upgrade preserves favorites and progress
+PASS rename survives reload
+PASS import reveals all with breakdown
+PASS apply renamed show to new episodes
+PASS catalog groups
+PASS duplicate import feedback
+PASS decoded artwork
+PASS cached groups follow edits
+PASS covers load in library
+PASS undo removal
+PASS undo progress reset
+PASS search opens library
+PASS search closes clean
+PASS video, audio, subtitles
+PASS video prevents idle dimming
+PASS chapter skip
+PASS episode order
+PASS covers wait during playback
+PASS quality
+PASS mute restores volume
+PASS hold speed
+PASS release speed
+PASS no center reveal
+PASS middle of titlebar leaves buttons hidden
+PASS corner shows all three buttons immediately without bar
+PASS window tracking covers native buttons even when inactive
+PASS native button clicks bypass movie handling
+PASS grace period when leaving corner
+PASS display aspect available
+PASS window buttons hide independently after exit
+PASS fullscreen handoff restores native titlebar controls
+PASS windowed auto hide restored after fullscreen
+PASS passing edge ignored
+PASS edge reveal
+PASS show bar keeps subtitled viewport fixed
+PASS pause releases display
+PASS focus loss
+PASS inactive corner reveals only window buttons
+PASS inactive hover ignored
+PASS resume while unfocused keeps display awake
+PASS focus loss keeps video fixed
+PASS return to library releases display
+PASS remember playhead
+PASS resume with rewind
+PASS corner reentry cancels pending hide
+PASS 16:9 window keeps video fixed
+PASS SDR no EDR
+PASS color controls
+PASS EWA and detail
+PASS audio EQ and sync
+PASS compare original
+PASS compare restore
+PASS crop, zoom and rotation
+PASS HDR keeps display awake
+PASS high precision buffer
+PASS detect PQ
+PASS PQ layer
+PASS separate HDR adjustments
+PASS 4K HEVC hardware decode
+PASS 4K sustained playback
+PASS HDR switch off
+PASS paused decoder reload allows display sleep
+PASS HDR switch on and software decode
+PASS decoder keeps pause and position
+PASS restore hardware
+PASS HLG
+PASS SDR restored
+PASS settings menu
+PASS sidebar keeps video fixed
+PASS float
+PASS mini player keeps video fixed
+PASS mini window corner after resize
+PASS floating playback keeps display awake
+PASS restore window
+PASS hidden window releases display
+PASS restored playback keeps display awake
+PASS natural end
+PASS end releases display
+PASS replay keeps display awake
+PASS letterbox centered at full width
+PASS letterbox keeps video fixed
+PASS library restores standard window buttons
+PASS stop during playback releases display

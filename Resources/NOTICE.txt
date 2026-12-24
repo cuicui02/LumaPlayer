@@ -1,0 +1,12 @@
+Luma 2.4.0 • 光影
+Local Apple Silicon build. SwiftUI / AppKit / libmpv.
+The application source is supplied with this build under GPLv3. See LICENSE.
+The bundled dynamic libraries are unmodified copies from the local IINA 1.5.2 build (184).
+Their upstream licenses and attributions apply. This application is independent of IINA.
+IINA source and dependency build references: https://github.com/iina/iina/tree/v1.5.2
+mpv: https://github.com/mpv-player/mpv
+FFmpeg: https://ffmpeg.org/
+The included landscape samples are generated locally using Tests/scenes.cpp.
+LumaCast uses the unmodified ssdp/ssdp.go and soap/soap.go from goupnp v1.3.1
+https://github.com/huin/goupnp/tree/v1.3.1 (BSD-2-Clause, see goupnp-LICENSE.txt).
+Go standard library copyright The Go Authors (see Go-LICENSE.txt).
