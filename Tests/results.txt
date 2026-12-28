@@ -1,3 +1,38 @@
+Luma 2.5.0 (14) · 本地播放补测
+
+环境为 Apple M1 Pro、macOS 15.8.2。使用 v2.5.0 的测试构建，窗口内容区 1140 × 738 点。
+Tests/hdr.sh 生成的 PQ 片段为 3840 × 2160、24 fps、HEVC Main 10、BT.2020、无音轨。
+同一构建的集成测试确认 hwdec-current 为 videotoolbox，解码像素格式为 p010，
+应用配置 HDR · PQ 输出，渲染缓冲为每通道 16 位。渲染缓冲位深不等同于屏幕位深。
+另有 1280 × 720 的 HLG 片段，用于验证 HLG 识别及输出切换。
+
+窗口可见性会影响渲染。主集成测试不要求窗口可见，一次 3.916 秒的采样新增 89 帧丢帧。
+另用项目自带的 --check-visible 连跑三次，窗口可见时的结果如下。
+第 1 次播放时钟未前进，未通过。第 2、3 次各前进 4.0 秒，frame-drop-count 均未增加。
+这两次采样开始时窗口可见，应用未激活。下列命令可在独立的工作目录复测短片。
+
+./Tests/run.sh --check-visible
+../../work/native/TestCinema.app/Contents/MacOS/Luma --check-visible
+
+60 秒补测使用同一段视频，先用 ffmpeg -stream_loop 6 -i smpte2084.mkv -c copy long.mkv
+无损拼接为约 70 秒的片段，放在独立测试目录替代 smpte2084.mkv。
+仅在临时副本调整 Tests/Integration.swift 的 --check-visible 分支，播放器源码未改动。
+打开窗口后开始播放，等待 3.5 秒，再每秒读取一次窗口可见性、time-pos、frame-drop-count、
+decoder-frame-drop-count、解码器、输出和暂停状态，记录第 0 至 60 秒。调度时间可能有偏差。
+第一次激活窗口时，采样全程 pause=yes，播放位置停在 0.125 秒，原因未确定。该次不能用于评价流畅度。
+第二次使用 orderFrontRegardless 显示窗口，忽略鼠标事件，不主动激活应用。
+61 次采样均显示 3840 × 2160、videotoolbox、HDR · PQ、16 位渲染缓冲、未暂停。
+采样点    实际经过时间   窗口可见   播放位置     frame-drop-count   decoder-frame-drop-count
+ 0           0.000 s      否         3.042 s           60                    0
+ 2           2.100 s      是         5.333 s           93                    0
+49          49.402 s      是        52.620 s           93                    0
+50          50.402 s      否        53.620 s           93                    0
+60          63.000 s      否        66.119 s          383                    0
+
+第 2 至 49 个采样点共 48 次均报告窗口可见，这段播放位置前进 47.287 秒，丢帧计数维持在 93。
+整轮包含窗口不可见及切换时段，播放位置前进 63.077 秒，渲染丢帧计数新增 323，解码丢帧计数未变。
+这是单机、窗口模式、无音频的合成片测试。不能据此推断其他片源、全屏、长片音画同步或功耗表现。
+
 Luma 2.5.0 (14) · 投屏时把内封图片字幕和特效字幕转成文本
 
 GOPROXY=off Tests/run.sh 通过 155 项应用检查和全部模拟投屏测试。Cast 目录下另跑

@@ -1,8 +1,8 @@
 ![LUMA · 暮色中的长夜灯塔](Preview/luma-cover.webp)
 
 <h1 align="center">光影 Luma</h1>
-<p align="center"><strong>在 Mac 上选片，到电视上接着看。</strong><br>
-为 Apple Silicon 打造的本地视频播放器，支持 HDR、剧集管理和 DLNA 原画投屏。</p>
+<p align="center"><strong>为 Apple Silicon 打造的 4K HDR 本地播放器</strong><br>
+libmpv 播放引擎 · VideoToolbox 硬件解码 · 六种画质预设</p>
 
 <p align="center">
   <strong><a href="https://github.com/cuicui02/LumaPlayer/releases/download/v2.5.0/Luma-2.5.0-arm64.dmg">下载 Luma 2.5.0 for Mac（DMG · 33 MB）</a></strong><br>
@@ -12,45 +12,65 @@
 <p align="center">
   <a href="#安装与校验">安装与校验</a> ·
   <a href="https://github.com/cuicui02/LumaPlayer/releases/tag/v2.5.0">发布说明</a> ·
-  <a href="#从源码运行">从源码运行</a> ·
   <a href="GUIDE.md">使用指南</a> ·
+  <a href="GUIDE.md#dlna-原画投屏">原画投屏</a> ·
+  <a href="#从源码运行">从源码运行</a> ·
   <a href="https://github.com/cuicui02/LumaPlayer/issues">反馈问题</a>
 </p>
 
-## 电视能播电影，却看不到字幕？
+## 在 Mac 上看 4K HDR 电影
 
-有些电视会列出 MKV 里的字幕轨，选中后却一个字也不显示。**Luma 2.5 在投屏时把内封字幕转成 SRT 文本**，让支持这种格式的电视也能读到台词。画面和声音直接取自原片，无需转码，也不用另存一份电影。
+把一部 4K MKV 拖进窗口，Luma 会优先尝试硬件解码。播放期间，片库会暂停生成封面，把解码资源留给正在看的电影。
 
-[![Mac 上播放《暮色山海》，字幕显示在画面下方](Preview/playback.webp)](Preview/播放.png)
+Luma 和 [IINA](https://github.com/iina/iina) 都使用 **libmpv** 播放引擎。这个版本内置了来自 [IINA 1.5.2](Resources/NOTICE.txt) 的 libmpv 和 FFmpeg 动态库，安装后可独立运行。
 
-- **图片字幕 PGS**　Mac 用系统自带的文字识别，边播边读，双语字幕可以保留两行。识别在本机完成。
-- **特效字幕 ASS**　保留台词，去掉字体、位置和动画效果。磁盘上的原文件保持不变。
+[![Luma 在 Mac 上播放《暮色山海》，字幕和播放条各有位置](Preview/playback.webp)](Preview/播放.png)
 
-在一集 **8.96 GB 的 4K 样片**中，识别结果与另一条文本字幕逐句对照，860 句可比的中文里有 **854 句完全一致**。这是单片测试，识别可能出错。转换后的影片尚未在实体电视上验证。[查看测试记录](Tests/results.txt) · [字幕兼容范围](GUIDE.md#电视上看不到字幕时)
+**4K 硬解实测**　在搭载 M1 Pro 的 Mac 上，Luma 2.5.0 通过 VideoToolbox 硬解了 **3840 × 2160、24 fps 的 HEVC 10-bit** 测试片，播放器输出为 HDR · PQ。[查看测试条件与丢帧记录](Tests/results.txt)
 
-## 把下一集也投到电视上
+**HDR 输出**　播放 PQ 或 HLG 片源时，如果屏幕支持扩展动态范围且高精度渲染可用，Luma 会以 PQ 输出。换到普通屏幕，libmpv 会将画面转为 SDR。两种输出各自记住调色设置。
 
-按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>C</kbd>，找到电视就能点选，上次用过的设备排在最前。开启「连播下一集」，播完后可以直接在电视上接着看。临时换集或切回 Mac，也能用同一条播放栏。
+**播放诊断**　按 <kbd>⌘</kbd> <kbd>,</kbd> 打开「画面与声音」，选「信息」就能看到片源、输出、帧率和丢帧数。「解码」一行显示 `videotoolbox`，就说明这部电影用上了 Mac 的硬件解码。
 
-| 在 Mac 上选片 | 投屏后用 Mac 控制 |
+## 同一段画面，随时对比原画
+
+[![在「增强」里选择精细预设，调整缩放、锐化和去色带](Preview/settings.webp)](Preview/settings.webp)
+
+| 片源 | 推荐预设 | 画面处理 |
+| :--- | :--- | :--- |
+| 高码率 4K、HDR 电影 | **原画** | 默认使用 Lanczos 放大，不额外锐化 |
+| 1080p 视频放到高分屏 | **精细** | EWA Lanczos Sharp 放大，配合自适应细节增强 |
+| 暗部或天空出现一圈圈色带 | **电影** | 轻度去色带，让渐变更自然 |
+
+还有「动画」「低清」「节能」三种预设。点「对比原画」暂时关掉调色和增强，再点「返回调整后」切回来。[查看六种预设与声音设置](GUIDE.md#画面与声音)
+
+## 从一句对白，接着看完一季
+
+- **看字幕**　把鼠标移到窗口底边，播放条淡入，画面和字幕留在原位。点对话框图标切换音轨和字幕。
+- **快进一段**　长按空格临时 2×，长按右箭头临时 3×，松开回到原速。按 <kbd>⌘</kbd> <kbd>P</kbd> 可切到迷你置顶窗口。
+- **接着看**　续播时默认往回退 3 秒，方便接上刚才的对白。也可以按季选集、自动连播，或跳过有明确章节标记的片头。
+
+| 从上次停下的地方继续 | 文件只叫 `03.mp4`，也能搜到 |
 | :--- | :--- |
-| [![首页的继续观看和最近添加](Preview/home.webp)](Preview/home.webp) | [![模拟客厅电视投屏界面](Preview/casting.webp)](Preview/投屏.png) |
-| 从上次停下的地方续播，按季浏览整部剧。 | 换集、暂停，或在支持远程音量的电视上按 ↑ ↓ 调音量。 |
+| [![首页的继续观看和最近添加](Preview/home.webp)](Preview/home.webp) | [![搜索长夜灯塔第二季第三集后打开选集页](Preview/episode.webp)](Preview/episode.webp) |
+| 同一磁盘上的目录改名或移动后，Luma 会尝试跟随。换硬盘也能[重新定位文件夹](GUIDE.md#移除与找回影片)，保留进度和收藏。 | 按 <kbd>⌘</kbd> <kbd>F</kbd> 搜 `长夜灯塔 S2E3`。只匹配一集时，点开剧集就定位到那一集。 |
 
-短暂断线时，Luma 会重试约 12 秒。仍未连上，就在 Mac 上保留电视最后回报的进度。投屏使用局域网 HTTP，请只在可信网络使用。设备的解码、跳转和进度回报能力各有不同。[投屏设置与排查](GUIDE.md#dlna-原画投屏)
+## 想换到大屏？用 DLNA 原画投屏
 
-## 找到那一集，保留上次看到的地方
+按 <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>C</kbd> 选择同一局域网里的电视。**视频和音频不转码**，可以用 Mac 换集、连播，在支持远程音量的电视上还能用方向键调音量。短暂断线时，Luma 会重试约 12 秒。切回 Mac 时，从电视最后回报的进度继续。
 
-| 文件只叫 `03.mp4`，也能搜到 | 文件夹换了位置，进度还在 |
-| :--- | :--- |
-| [![搜索长夜灯塔第二季第三集后打开选集页](Preview/episode.webp)](Preview/episode.webp) | [![管理文件夹中的重新定位操作](Preview/folders.webp)](Preview/folders.webp) |
-| 按 <kbd>⌘</kbd> <kbd>F</kbd> 搜 `长夜灯塔 S2E3`。只匹配一集时，点开剧集就定位到那一集。 | 同一磁盘上的目录改名或移动后，Luma 会尝试跟随。换硬盘可按文件夹重新定位，保留进度和收藏。 |
+[![在 Mac 上控制模拟客厅电视的播放、换集和音量](Preview/casting.webp)](Preview/投屏.png)
 
-想清理片库时，选「仅从片库移除」可保留原视频。选「移到废纸篓」则会先列出路径和数量，等你确认。[查看管理方法](GUIDE.md#移除与找回影片)
+**2.5 新增投屏字幕转换。** 有些电视能播 MKV，却显示不出内封字幕。Luma 可以在 Mac 上把 PGS 图片字幕识别成 SRT 文本，也能提取 ASS 字幕的台词。原文件保持不变，字幕特效会被省略。
 
-## 在 Mac 上看，画面也能细调
+<details>
+<summary>查看字幕实测和电视兼容性</summary>
 
-按 <kbd>⌘</kbd> <kbd>,</kbd> 打开侧栏。看夜景时可试试「电影」预设，减轻天空中的色带。点击「对比原画」查看差异。HDR 与 SDR 各自记住调色设置，换片时不用反复调回去。[六种画质预设](GUIDE.md#画面与声音)
+在一集 8.96 GB 的 4K 样片中，860 句可对照的中文里有 **854 句完全一致**。这是单片测试，识别可能出错。电视需要支持 MKV 内封 SRT，转换后的影片尚未在实体电视上验证。
+
+投屏使用局域网 HTTP，请只在可信网络使用。设备的解码、跳转和进度回报能力各有不同。[投屏设置与排查](GUIDE.md#dlna-原画投屏) · [字幕兼容范围](GUIDE.md#电视上看不到字幕时) · [测试记录](Tests/results.txt)
+
+</details>
 
 ## 安装与校验
 
