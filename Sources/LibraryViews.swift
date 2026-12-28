@@ -3,8 +3,13 @@ import SwiftUI
 struct LibraryView: View {
   @ObservedObject var shelf: Shelf
   @Binding var browser: LibraryBrowser
+  let width: CGFloat
   let open: (LibraryEntry) -> Void
   let add: () -> Void
+  // The filters move below the title when both no longer fit on one line.
+  private var compact: Bool {
+    width < (filtered && !shelf.missingIDs.isEmpty ? 1180 : 960)
+  }
   @Namespace private var modeNS
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -28,8 +33,9 @@ struct LibraryView: View {
       }
     } label: {
       Text("清除筛选")
-        .font(.system(size: 12.5, weight: .semibold))
-        .foregroundStyle(LumaTheme.crimsonBright)
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(LumaTheme.inkPrimary)
+        .underline()
         .fixedSize()
         .padding(.vertical, 6)
         .contentShape(Rectangle())
@@ -37,101 +43,108 @@ struct LibraryView: View {
     .buttonStyle(.plain)
   }
 
-  var controls: some View {
-    HStack(spacing: 10) {
-      CinemaSegmentedPill(
-        options: LibraryKind.allCases,
-        selection: $browser.kind,
-        label: \.rawValue
-      )
-      .fixedSize()
-      .help("单片包括电影和独立视频，剧集按剧名合并")
+  private var kinds: some View {
+    CinemaSegmentedPill(
+      options: LibraryKind.allCases,
+      selection: $browser.kind,
+      label: \.rawValue
+    )
+    .fixedSize()
+    .help("单片包括电影和独立视频，剧集按剧名合并")
+  }
 
-      Spacer(minLength: 8)
-
-      HStack(spacing: 8) {
-        Menu {
-          Picker("观看状态", selection: $browser.status) {
-            ForEach(WatchState.allCases, id: \.self) { Text($0.rawValue) }
-          }.pickerStyle(.inline)
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "line.3.horizontal.decrease.circle")
-              .font(.system(size: 12, weight: .medium))
-            Text(browser.status.rawValue)
-              .font(.system(size: 12.5, weight: browser.status != .all ? .semibold : .medium))
-          }
-        }
-        .modifier(CinemaMenuSurface(active: browser.status != .all))
-
-        Menu {
-          Picker("所在文件夹", selection: $browser.folder) {
-            Text("所有文件夹").tag(String?.none)
-            ForEach(shelf.folders, id: \.self) { folder in
-              Text((folder as NSString).abbreviatingWithTildeInPath).tag(Optional(folder))
-            }
-          }.pickerStyle(.inline)
-        } label: {
-          Image(systemName: browser.folder == nil ? "folder" : "folder.fill")
-            .font(.system(size: 12.5, weight: .medium))
-        }
-        .modifier(CinemaMenuSurface(active: browser.folder != nil))
-        .help("按所在文件夹筛选")
-
-        Rectangle()
-          .fill(LumaTheme.hairline)
-          .frame(width: 1, height: 16)
-          .padding(.horizontal, 2)
-
-        Menu {
-          Picker("排序", selection: $browser.sort) {
-            ForEach(LibrarySort.allCases, id: \.self) { option in
-              Text(option.rawValue).disabled(option == .count && browser.byFile)
-            }
-          }.pickerStyle(.inline)
-          Divider()
-          Toggle("反向排列", isOn: $browser.reverse)
-        } label: {
-          HStack(spacing: 5) {
-            Image(
-              systemName: browser.reverse == (browser.sort == .name) ? "arrow.down" : "arrow.up"
-            )
-            .font(.system(size: 11.5, weight: .semibold))
-            Text(browser.sort.rawValue)
-              .font(.system(size: 12.5, weight: .medium))
-          }
-        }
-        .modifier(CinemaMenuSurface())
-        .help("排序方式")
-
-        // Grid / List segmented pill toggle
-        HStack(spacing: 2) {
-          viewModeButton(icon: "rectangle.grid.2x2", active: !browser.byFile, help: "按剧名合并") {
-            withAnimation(LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion)) {
-              browser.byFile = false
-            }
-          }
-          viewModeButton(icon: "list.bullet", active: browser.byFile, help: "逐个文件查看") {
-            withAnimation(LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion)) {
-              browser.byFile = true
-              if browser.sort == .count {
-                browser.sort = .name
-                browser.reverse = false
-              }
-            }
-          }
-        }
-        .padding(3)
-        .background {
-          Capsule()
-            .fill(Color.white.opacity(0.06))
-            .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
+  private var controls: some View {
+    HStack(spacing: 8) {
+      Menu {
+        Picker("观看状态", selection: $browser.status) {
+          ForEach(WatchState.allCases, id: \.self) { Text($0.rawValue) }
+        }.pickerStyle(.inline)
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "line.3.horizontal.decrease")
+            .font(.system(size: 12, weight: .semibold))
+          Text(browser.status == .all ? "状态" : browser.status.rawValue)
+            .font(.system(size: 13, weight: browser.status != .all ? .semibold : .medium))
         }
       }
+      .modifier(CinemaMenuSurface(active: browser.status != .all))
+      .help("按观看状态筛选")
+
+      Menu {
+        Picker("所在文件夹", selection: $browser.folder) {
+          Text("所有文件夹").tag(String?.none)
+          ForEach(shelf.folders, id: \.self) { folder in
+            Text((folder as NSString).abbreviatingWithTildeInPath).tag(Optional(folder))
+          }
+        }.pickerStyle(.inline)
+        Divider()
+        Button("管理文件夹…") { shelf.showFolders() }
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: browser.folder == nil ? "folder" : "folder.fill")
+            .font(.system(size: 13, weight: .medium))
+          if let folder = browser.folder {
+            Text(shortName(folder)).font(.system(size: 13, weight: .semibold))
+          }
+        }
+      }
+      .modifier(CinemaMenuSurface(active: browser.folder != nil))
+      .help(browser.folder.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "按所在文件夹筛选")
+
+      Rectangle()
+        .fill(LumaTheme.hairline)
+        .frame(width: 1, height: 16)
+        .padding(.horizontal, 2)
+
+      Menu {
+        Picker("排序", selection: Binding(get: { browser.effectiveSort }, set: { browser.sort = $0 })) {
+          ForEach(LibrarySort.allCases, id: \.self) { option in
+            Text(option.rawValue).disabled(option == .count && browser.byFile)
+          }
+        }.pickerStyle(.inline)
+        Divider()
+        Toggle("反向排列", isOn: $browser.reverse)
+      } label: {
+        HStack(spacing: 5) {
+          Image(
+            systemName: browser.reverse == (browser.effectiveSort == .name) ? "arrow.down" : "arrow.up"
+          )
+          .font(.system(size: 12, weight: .semibold))
+          Text(browser.effectiveSort.rawValue)
+            .font(.system(size: 13, weight: .medium))
+        }
+      }
+      .modifier(CinemaMenuSurface())
+      .help("排序方式")
+
+      // Grid / List segmented pill toggle
+      HStack(spacing: 2) {
+        viewModeButton(icon: "rectangle.grid.2x2", active: !browser.byFile, help: "按剧名合并") {
+          withAnimation(LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion)) {
+            browser.byFile = false
+          }
+        }
+        viewModeButton(icon: "list.bullet", active: browser.byFile, help: "逐个文件查看") {
+          withAnimation(LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion)) {
+            browser.byFile = true
+          }
+        }
+      }
+      .padding(3)
+      .background {
+        Capsule()
+          .fill(Color.white.opacity(0.06))
+          .overlay { Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75) }
+      }
     }
-    .menuStyle(.borderlessButton)
-    .menuIndicator(.hidden)
-    .fixedSize(horizontal: false, vertical: true)
+    .fixedSize()
+  }
+
+  // Menu labels don't truncate on their own.
+  private func shortName(_ folder: String) -> String {
+    let name = (folder as NSString).lastPathComponent
+    let limit = compact ? 6 : 12
+    return name.count > limit ? name.prefix(limit) + "…" : name
   }
 
   private func viewModeButton(
@@ -139,7 +152,7 @@ struct LibraryView: View {
   ) -> some View {
     Button(action: action) {
       Image(systemName: icon)
-        .font(.system(size: 12.5, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(active ? LumaTheme.inkPrimary : LumaTheme.inkSecondary)
         .frame(width: 30, height: 24)
         .background {
@@ -160,7 +173,8 @@ struct LibraryView: View {
   }
 
   var body: some View {
-    let rows = browser.filter(shelf.entries(byFile: browser.byFile))
+    let rows = shelf.rows(for: browser)
+    let animateRows = shelf.library.count <= 200
     VStack(alignment: .leading, spacing: 16) {
       if let report = shelf.report {
         HStack(spacing: 12) {
@@ -174,7 +188,7 @@ struct LibraryView: View {
           }
 
           Text(report.summary)
-            .font(.system(size: 13.5, weight: .medium))
+            .font(.system(size: 13, weight: .medium))
             .foregroundStyle(LumaTheme.inkPrimary)
 
           Spacer()
@@ -188,7 +202,7 @@ struct LibraryView: View {
             }
           } label: {
             Text("查看本次文件")
-              .font(.system(size: 12.5, weight: .semibold))
+              .font(.system(size: 13, weight: .semibold))
               .foregroundStyle(LumaTheme.canvas)
               .padding(.horizontal, 12)
               .padding(.vertical, 5)
@@ -225,58 +239,54 @@ struct LibraryView: View {
 
       HStack(alignment: .center, spacing: 12) {
         Text(browser.tab.rawValue)
-          .font(.system(size: 30, weight: .bold))
-          .tracking(-0.5)
+          .font(.system(size: 28, weight: .bold))
           .foregroundStyle(LumaTheme.inkPrimary)
-
-        Text(browser.byFile ? "\(rows.count) 个文件" : "\(rows.count) 部")
-          .font(.system(size: 13, weight: .semibold).monospacedDigit())
-          .foregroundStyle(LumaTheme.inkSecondary)
-          .padding(.horizontal, 10)
-          .padding(.vertical, 4)
-          .background(Color.white.opacity(0.07), in: Capsule())
-          .contentTransition(.numericText())
-
-        // Kept on the title line so that filtering doesn't move the page.
-        if filtered {
-          HStack(spacing: 8) {
-            if browser.imported != nil { CinemaBadge(text: "本次导入", accent: true) }
-            if let folder = browser.folder {
-              CinemaBadge(text: (folder as NSString).lastPathComponent)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 180, alignment: .leading)
-                .help((folder as NSString).abbreviatingWithTildeInPath)
-            }
-            if !rows.isEmpty { clearButton }
-          }
-          .transition(.opacity)
-        }
-
-        Spacer()
+          .fixedSize()
 
         if !shelf.library.isEmpty {
-          Button(action: add) {
-            HStack(spacing: 6) {
-              Image(systemName: "folder.badge.plus")
-                .font(.system(size: 13, weight: .semibold))
-              Text("添加文件夹")
-                .font(.system(size: 13, weight: .semibold))
+          Text(browser.byFile ? "\(rows.count) 个文件" : "\(rows.count) 部")
+            .font(.system(size: 13, weight: .medium).monospacedDigit())
+            .foregroundStyle(LumaTheme.inkMuted)
+            .contentTransition(.numericText())
+            .fixedSize()
+
+          if !compact { kinds.padding(.leading, 6) }
+
+          // Kept on the title line so that filtering doesn't move the page.
+          if filtered {
+            HStack(spacing: 10) {
+              if browser.imported != nil { CinemaBadge(text: "本次导入") }
+              if !rows.isEmpty { clearButton }
             }
-            .foregroundStyle(LumaTheme.inkPrimary)
-            .padding(.horizontal, 14)
-            .frame(height: 32)
-            .background {
-              Capsule()
-                .fill(Color.white.opacity(0.10))
-                .overlay { Capsule().strokeBorder(LumaTheme.specularStroke, lineWidth: 0.75) }
-            }
+            .transition(.opacity)
           }
-          .buttonStyle(.plain)
+
+          Spacer(minLength: 0)
+
+          if !shelf.missingIDs.isEmpty {
+            Button {
+              shelf.showFolders()
+            } label: {
+              CinemaFilterPill(
+                title: "\(shelf.missingIDs.count) 个待定位", icon: "exclamationmark.triangle.fill",
+                warning: true)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("检查文件或重新定位")
+          }
+          if !compact { controls }
         }
       }
+      .frame(minHeight: 36)
 
-      if !shelf.library.isEmpty { controls }
+      if compact && !shelf.library.isEmpty {
+        HStack(spacing: 10) {
+          kinds
+          Spacer(minLength: 0)
+          controls
+        }
+      }
 
       if rows.isEmpty {
         VStack(spacing: 16) {
@@ -300,10 +310,10 @@ struct LibraryView: View {
               filtered
                 ? "试试其他关键词，或清除筛选查看全部内容。"
                 : browser.tab == .favorites
-                  ? "播放时点心形按钮，或在片库里右键点击影片，选择「加入收藏」。"
+                  ? "播放时点片名旁的心形按钮，或在片库里右键点击影片，选择「加入收藏」。"
                   : "添加文件夹后，带季集编号的视频会按剧名合并，其余归入单片。"
             )
-            .font(.system(size: 13.5))
+            .font(.system(size: 13))
             .foregroundStyle(LumaTheme.inkSecondary)
             .lineSpacing(3)
             .frame(maxWidth: 420)
@@ -327,33 +337,146 @@ struct LibraryView: View {
       } else if browser.byFile {
         LazyVStack(spacing: 4) {
           ForEach(rows) { entry in
-            FileRow(shelf: shelf, entry: entry) { open(entry) }
+            FileRow(shelf: shelf, entry: entry, missing: shelf.missingIDs.contains(entry.first.id)) {
+              open(entry)
+            }
           }
         }
         .padding(.top, 2)
       } else {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 222), spacing: 20)], spacing: 26) {
           ForEach(rows) { entry in
-            Tile(shelf: shelf, entry: entry) { open(entry) }
+            Tile(shelf: shelf, entry: entry, match: browser.searchTarget(in: entry),
+                 missingCount: shelf.missingCount(in: entry)) { open(entry) }
+            .equatable()
           }
         }
         .padding(.top, 4)
         // Cards glide to their new places. Skipped for big libraries, where it would stutter.
         .animation(
-          rows.count > 200 ? nil : LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion),
+          animateRows ? LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion) : nil,
           value: Arrangement(browser))
       }
     }
-    .animation(LumaMotion.adaptive(LumaMotion.snappy, reduceMotion: reduceMotion), value: filtered)
-    .padding(.horizontal, 36)
-    .padding(.top, 14)
+    .animation(
+      animateRows ? LumaMotion.adaptive(LumaMotion.snappy, reduceMotion: reduceMotion) : nil,
+      value: filtered)
+    .padding(.horizontal, LumaTheme.margin(width))
+    .padding(.top, 18)
     .padding(.bottom, 32)
   }
 }
 
-struct FileRow: View {
+struct LibraryFolders: View {
   @ObservedObject var shelf: Shelf
+  @State private var feedback: String?
+  @Environment(\.dismiss) private var dismiss
+
+  private func row(_ path: String, items: [Movie]) -> some View {
+    let name = (path as NSString).lastPathComponent
+    let missing = items.count { shelf.missingIDs.contains($0.id) }
+    return HStack(spacing: 12) {
+      Image(systemName: missing == 0 ? "folder.fill" : "exclamationmark.triangle.fill")
+        .font(.system(size: 19))
+        .foregroundStyle(missing == 0 ? LumaTheme.inkSecondary : LumaTheme.warning)
+        .frame(width: 28)
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 8) {
+          Text(name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+          Text("\(items.count) 个视频")
+            .foregroundStyle(LumaTheme.inkSecondary).fixedSize()
+          if missing > 0 {
+            Text("\(missing) 个待定位").foregroundStyle(LumaTheme.warning).fixedSize()
+          }
+        }
+        Text((path as NSString).abbreviatingWithTildeInPath)
+          .foregroundStyle(LumaTheme.inkSecondary)
+          .lineLimit(1).truncationMode(.middle).help(path)
+      }
+      Spacer(minLength: 2)
+      Button("查看") {
+        shelf.endSearch()
+        shelf.report = nil
+        shelf.browser.show(.library)
+        shelf.browser.folder = path
+        shelf.browser.byFile = true
+        dismiss()
+      }
+      .buttonStyle(.plain)
+      Button {
+        if let first = items.first {
+          shelf.chooseLocation(for: first, directory: true, feedback: { feedback = $0 })
+        }
+      } label: {
+        CinemaFilterPill(title: "重新定位", icon: "folder.badge.questionmark", warning: missing > 0)
+      }
+      .buttonStyle(.plain)
+      Button {
+        shelf.requestRemoval(items, name: name)
+        if shelf.library.isEmpty { dismiss() }
+      } label: {
+        Image(systemName: "trash").frame(width: 28, height: 30).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("从片库移除此目录下的 \(items.count) 个视频，保留原文件")
+      .accessibilityLabel("从片库移除此文件夹中的视频")
+    }
+    .font(.system(size: 13))
+    .padding(.horizontal, 12)
+    .padding(.vertical, 13)
+    .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  var body: some View {
+    let groups = Dictionary(grouping: shelf.library, by: \.folder)
+    let paths = shelf.folders
+    let needsHelp = Set(shelf.library.filter { shelf.missingIDs.contains($0.id) }.map(\.folder))
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 10) {
+        Text("管理文件夹").font(.system(size: 21, weight: .bold))
+        Text("\(paths.count) 个目录 · \(shelf.library.count) 个视频")
+          .font(.system(size: 13)).foregroundStyle(LumaTheme.inkSecondary)
+        Spacer()
+        if shelf.checkingLocations { ProgressView().controlSize(.small) }
+        Button {
+          feedback = nil
+          shelf.checkLocations()
+        } label: {
+          CinemaFilterPill(title: "重新检查", icon: "arrow.clockwise")
+        }
+        .buttonStyle(.plain)
+        .disabled(shelf.checkingLocations)
+        Button { dismiss() } label: { Image(systemName: "xmark") }
+          .buttonStyle(GlassCircleAction(size: 30))
+          .keyboardShortcut(.cancelAction)
+          .accessibilityLabel("关闭")
+      }
+      Text("按视频所在目录列出。改名或移动后，选择新目录即可按原文件名找回。移除只影响片库。")
+        .font(.system(size: 13)).foregroundStyle(LumaTheme.inkSecondary)
+      if let feedback {
+        Text(feedback).font(.system(size: 13, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+      }
+      ScrollView {
+        LazyVStack(spacing: 8) {
+          ForEach(paths.filter(needsHelp.contains) + paths.filter { !needsHelp.contains($0) }, id: \.self) { path in
+            row(path, items: groups[path] ?? [])
+          }
+        }
+        .padding(.bottom, 52)
+      }
+    }
+    .padding(22)
+    .frame(width: 650, height: 400)
+    .foregroundStyle(LumaTheme.inkPrimary)
+    .background(LumaTheme.canvas)
+    .modifier(UndoBar(shelf: shelf))
+  }
+}
+
+struct FileRow: View {
+  let shelf: Shelf
   let entry: LibraryEntry
+  var missing = false
   // Inside a show's own page the show name goes without saying.
   var inShow = false
   var current = false
@@ -366,6 +489,7 @@ struct FileRow: View {
   private var progress: Double { m.watched ? 0 : m.ratio }
 
   private var statusText: String {
+    if missing { return "待定位" }
     if m.ongoing { return "观看至 " + stamp(m.progress) }
     return entry.state.rawValue
   }
@@ -390,15 +514,9 @@ struct FileRow: View {
             if progress > 0 {
               VStack {
                 Spacer()
-                GeometryReader { g in
-                  ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.24))
-                    Rectangle()
-                      .fill(LumaTheme.crimson)
-                      .frame(width: g.size.width * min(1, max(0, progress)))
-                  }
-                }
-                .frame(height: 2.5)
+                ProgressTrack(ratio: progress)
+                .frame(height: 3)
+                .padding(6)
               }
             }
           }
@@ -412,11 +530,11 @@ struct FileRow: View {
           VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
               Text(inShow ? "第 \(m.episode) 集" : m.label)
-                .font(.system(size: 14.5, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(LumaTheme.inkPrimary)
               if m.duration > 0 {
-                Text(stamp(m.duration))
-                  .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                Text(span(m.duration))
+                  .font(.system(size: 12, weight: .medium).monospacedDigit())
                   .foregroundStyle(LumaTheme.inkMuted)
               }
             }
@@ -437,20 +555,31 @@ struct FileRow: View {
           }
 
           HStack(spacing: 5) {
-            if entry.state == .done {
+            if missing {
+              Image(systemName: "exclamationmark.triangle.fill")
+            } else if entry.state == .done {
               Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
             }
             Text(statusText)
               .font(.system(size: 12, weight: .medium).monospacedDigit())
           }
-          .foregroundStyle(m.ongoing ? LumaTheme.crimsonBright : LumaTheme.inkMuted)
+          .foregroundStyle(
+            missing ? LumaTheme.warning : m.ongoing ? LumaTheme.inkPrimary : LumaTheme.inkMuted)
+          .fixedSize()
+          .frame(minWidth: 64, alignment: .trailing)
+          .opacity(hover ? 0 : 1)
         }
         .contentShape(Rectangle())
       }
       .buttonStyle(PressableSurface())
-
-      EntryMenu(shelf: shelf, entry: entry)
-        .opacity(hover ? 1.0 : 0.55)
+      // Takes the place of the status under the pointer, so the text can end on the margin.
+      .overlay(alignment: .trailing) {
+        HStack(spacing: 3) {
+          RemoveButton(shelf: shelf, entry: entry)
+          EntryMenu(shelf: shelf, entry: entry)
+        }
+        .opacity(hover ? 1 : 0)
+      }
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
@@ -462,6 +591,71 @@ struct FileRow: View {
     .onHover { hover = $0 }
     .help(m.path)
     .modifier(EntryActions(shelf: shelf, entry: entry))
+  }
+}
+
+extension Shelf {
+  func showFolders() {
+    checkLocations()
+    managingFolders = true
+  }
+
+  func missingCount(in entry: LibraryEntry) -> Int {
+    guard !missingIDs.isEmpty else { return 0 }
+    return entry.items.count { missingIDs.contains($0.id) }
+  }
+
+  func requestRemoval(_ items: [Movie], name: String) {
+    if items.count > 1 {
+      let alert = NSAlert()
+      alert.messageText = "从片库移除「\(name)」？"
+      alert.informativeText = "将移除全部 \(items.count) 个视频的片库记录，包括收藏和进度。电脑中的原文件会保留。"
+      alert.addButton(withTitle: "取消")
+      alert.addButton(withTitle: "移除 \(items.count) 个视频").hasDestructiveAction = true
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+    }
+    removeFromLibrary(items)
+  }
+}
+
+struct RemoveButton: View {
+  let shelf: Shelf
+  let entry: LibraryEntry
+  @State private var hover = false
+
+  var body: some View {
+    let title = entry.grouped ? "从片库移除整部剧（\(entry.items.count) 集）" : "从片库移除"
+    Menu {
+      RemovalCommands(shelf: shelf, entry: entry)
+    } label: {
+      Image(systemName: "trash")
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(hover ? LumaTheme.crimsonBright : LumaTheme.inkSecondary)
+        .frame(width: 28, height: 24)
+        .background(hover ? Color.white.opacity(0.12) : .clear, in: Capsule())
+        .contentShape(Rectangle())
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .focusable(false)
+    .fixedSize()
+    .onHover { hover = $0 }
+    .accessibilityLabel("删除选项")
+    .help(title + "，或将原文件移到废纸篓")
+  }
+}
+
+private struct RemovalCommands: View {
+  let shelf: Shelf
+  let entry: LibraryEntry
+
+  var body: some View {
+    Button(entry.grouped ? "仅从片库移除整部剧（\(entry.items.count) 集）" : "仅从片库移除（保留原文件）") {
+      shelf.requestRemoval(entry.items, name: entry.first.title)
+    }
+    Button(entry.grouped ? "将整部剧的原文件移到废纸篓…" : "将原文件移到废纸篓…", role: .destructive) {
+      shelf.confirmTrash(entry.items)
+    }
   }
 }
 
@@ -484,10 +678,11 @@ struct EntryMenu: View {
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
+    .focusable(false)
     .fixedSize()
     .onHover { hover = $0 }
     .help("管理")
-    .sheet(isPresented: $editing) { MetadataEditor(shelf: shelf, entry: entry) }
+    .sheet(isPresented: $editing) { MetadataEditor(shelf: shelf, entry: entry).focusEffectDisabled() }
   }
 }
 
@@ -501,7 +696,7 @@ struct EntryActions: ViewModifier {
       .contextMenu {
         if entry.first.demo == nil { MediaCommands(shelf: shelf, entry: entry, editing: $editing) }
       }
-      .sheet(isPresented: $editing) { MetadataEditor(shelf: shelf, entry: entry) }
+      .sheet(isPresented: $editing) { MetadataEditor(shelf: shelf, entry: entry).focusEffectDisabled() }
   }
 }
 
@@ -534,11 +729,16 @@ struct MediaCommands: View {
     Button("在 Finder 中显示") {
       NSWorkspace.shared.activateFileViewerSelecting(entry.items.map(\.url))
     }
-    if !entry.grouped {
-      Button("从片库移出（保留文件）") {
-        shelf.undoable("已移出「\(entry.first.label)」", entry.items) { shelf.remove(entry.first) }
-      }
+    if Set(entry.items.map(\.folder)).count == 1 {
+      Button("重新定位文件夹…") { shelf.chooseLocation(for: entry.first, directory: true) }
+    } else {
+      Button("管理文件夹…") { shelf.showFolders() }
     }
+    if !entry.grouped {
+      Button("重新定位此文件…") { shelf.chooseLocation(for: entry.first, directory: false) }
+    }
+    Divider()
+    RemovalCommands(shelf: shelf, entry: entry)
   }
 }
 
@@ -683,20 +883,17 @@ struct SeriesView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    let items = shelf.episodes(show)
-    if !items.isEmpty {
-      let entry = LibraryEntry(items)
-      let active = season.flatMap { entry.seasons.contains($0) ? $0 : nil } ?? entry.next.season
+    if let entry = shelf.entry(for: show) {
+      let items = entry.items
+      let target = shelf.browser.searchTarget(in: entry) ?? entry.next
+      let active = season.flatMap { entry.seasons.contains($0) ? $0 : nil } ?? target.season
       let episodes = items.filter { $0.season == active && (!unfinished || !$0.watched) }
-      let ratio =
-        items.isEmpty
-        ? 0.0
-        : items.reduce(0.0) { $0 + ($1.watched ? 1.0 : $1.ratio) } / Double(items.count)
+      let ratio = items.reduce(0.0) { $0 + ($1.watched ? 1.0 : $1.ratio) } / Double(items.count)
 
       VStack(spacing: 0) {
         // Apple TV+ Atmospheric Show Detail Header
         ZStack(alignment: .bottomLeading) {
-          Art(m: entry.next, size: 320)
+          Art(m: target, size: 320)
             .blur(radius: 18)
             .scaleEffect(1.12)
             .opacity(0.55)
@@ -739,32 +936,25 @@ struct SeriesView: View {
                 HStack(spacing: 8) {
                   CinemaBadge(text: entry.subtitle)
                   Text("已看完 \(entry.completed) / \(entry.items.count) 集")
-                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(LumaTheme.inkSecondary)
                 }
 
                 if ratio > 0 {
-                  GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                      Capsule().fill(Color.white.opacity(0.16))
-                      Capsule()
-                        .fill(LumaTheme.crimson)
-                        .frame(width: g.size.width * min(1, ratio))
-                    }
-                  }
-                  .frame(width: 170, height: 3)
-                  .padding(.top, 2)
+                  ProgressTrack(ratio: ratio)
+                    .frame(width: 180, height: 4)
+                    .padding(.top, 3)
                 }
               }
 
               Spacer(minLength: 12)
 
               Button {
-                play(entry.next)
+                play(target)
               } label: {
                 Label(
-                  (entry.next.ongoing ? "续播 " : entry.state == .done ? "重看 " : "播放 ")
-                    + entry.next.number,
+                  (target.ongoing ? "续播 " : target.watched ? "重看 " : "播放 ")
+                    + target.number,
                   systemImage: "play.fill"
                 )
               }
@@ -797,16 +987,16 @@ struct SeriesView: View {
             } label: {
               HStack(spacing: 5) {
                 Text(active == 0 ? "特别篇" : "第 \(active) 季")
-                  .font(.system(size: 12.5, weight: .medium))
+                  .font(.system(size: 13, weight: .medium))
                 Image(systemName: "chevron.up.chevron.down")
-                  .font(.system(size: 10.5, weight: .semibold))
+                  .font(.system(size: 11, weight: .semibold))
               }
             }
             .modifier(CinemaMenuSurface())
           }
 
           Text(unfinished ? "剩余 \(episodes.count) 集" : "本季 \(episodes.count) 集")
-            .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+            .font(.system(size: 13, weight: .medium).monospacedDigit())
             .foregroundStyle(LumaTheme.inkSecondary)
 
           Spacer()
@@ -862,8 +1052,9 @@ struct SeriesView: View {
               LazyVStack(spacing: 5) {
                 ForEach(descending ? Array(episodes.reversed()) : episodes) { e in
                   FileRow(
-                    shelf: shelf, entry: LibraryEntry([e], group: false), inShow: true,
-                    current: e.id == entry.next.id && entry.state != .done
+                    shelf: shelf, entry: LibraryEntry([e], group: false),
+                    missing: shelf.missingIDs.contains(e.id), inShow: true,
+                    current: e.id == target.id
                   ) { play(e) }
                 }
               }
@@ -873,7 +1064,9 @@ struct SeriesView: View {
           }
           .id(active)
           // Long seasons open at the episode to watch next.
-          .onAppear { reader.scrollTo(entry.next.id, anchor: .center) }
+          .onAppear {
+            if active == target.season { reader.scrollTo(target.id, anchor: .center) }
+          }
         }
       }
       .modifier(UndoBar(shelf: shelf))

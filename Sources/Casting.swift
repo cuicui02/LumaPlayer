@@ -1,10 +1,20 @@
 import SwiftUI
 
+struct CastService: Codable {
+  let type, control, info: String
+  enum CodingKeys: String, CodingKey { case type = "Type", control = "Control", info = "Info" }
+}
+
 struct CastDevice: Codable, Identifiable {
+  var udn = ""
   let name, address, local, control, service: String
+  var volume, formats: CastService?
   var id: String { control }
+  // The address and port can change between sessions.
+  var identity: String { udn.isEmpty ? name : udn }
   enum CodingKeys: String, CodingKey {
-    case name = "Name", address = "Address", local = "Local", control = "Control", service = "Service"
+    case udn = "ID", name = "Name", address = "Address", local = "Local", control = "Control"
+    case service = "Service", volume = "Volume", formats = "Formats"
   }
 }
 
@@ -14,10 +24,26 @@ private struct CastRequest: Encodable {
   let position, duration: Double
 }
 
+private struct CastCommand: Encodable {
+  let action: String
+  var value = 0.0
+  let seq: Int
+  var file, title: String?
+  var position, duration: Double?
+}
+
+// The TV's own scale, often 0 to 100.
+struct CastLevel: Decodable, Equatable {
+  var value, max: Int
+  var muted: Bool
+}
+
 struct CastEvent: Decodable {
   var devices: [CastDevice]?
   var state: String?
   var position: Double?
+  var volume: CastLevel?
+  var seq: Int?
   var notice, error: String?
 }
 
@@ -72,7 +98,12 @@ final class CastProcess {
           }
         }
       }
-      self?.reportFailure("投屏服务已退出，请重试。")
+      if self?.discovery == true {
+        // A search simply ends. Its last event carries nothing.
+        DispatchQueue.main.async { [weak self] in self?.deliver(CastEvent()) }
+      } else {
+        self?.reportFailure("投屏服务已退出，请重试。")
+      }
     }
   }
 
@@ -114,6 +145,10 @@ final class CastSession {
   let helper = CastProcess()
   let startedPaused: Bool
   var pendingSeek: DispatchWorkItem?
+  var pendingVolume = false
+  var scrolled = 0.0
+  // Numbers the commands. Reports that predate the latest one are out of date.
+  var seq = 0, volumeSeq = 0, fileSeq = 0
   private let activity: NSObjectProtocol
 
   init(device: CastDevice, paused: Bool) {
@@ -151,6 +186,7 @@ extension Playback {
     }
     cast = session
     castReady = false
+    UserDefaults.standard.set(device.identity, forKey: "castDevice")
     paused = true
     dragging = false
     set("pause", "yes")
@@ -158,7 +194,26 @@ extension Playback {
     controls = true
   }
 
+  // Hands the next episode to the same TV once this Mac knows its length.
+  func castEpisode(_ m: Movie, from position: Double) {
+    elapsed = position
+    if position > 0 { _ = video.send(["seek", String(position), "absolute+exact"]) }
+    send("load") {
+      CastCommand(
+        action: $0, seq: $1, file: m.path, title: m.label, position: position, duration: duration)
+    }
+    cast?.fileSeq = cast?.seq ?? 0
+  }
+
+  func pauseSharing() {
+    cast?.pendingSeek?.cancel()
+    cast?.pendingSeek = nil
+    castReady = false
+    castTrouble = nil
+  }
+
   private func castUpdate(_ event: CastEvent) {
+    guard let cast else { return }
     if let error = event.error {
       finishCast(pause: castReady)
       shelf.message = error
@@ -168,17 +223,36 @@ extension Playback {
       message(notice, "tv")
       toastUntil = Date().addingTimeInterval(3.5)
     }
-    guard let state = event.state else { return }
-    if state == "ended" || state == "stopped" {
-      if state == "ended" { elapsed = duration }
-      finishCast(pause: true)
-      message(state == "ended" ? "投屏播放完毕" : "电视已停止播放", "tv")
-      return
+    let seq = event.seq ?? 0
+    if let level = event.volume, seq >= cast.volumeSeq, !cast.pendingVolume, castLevel != level {
+      castLevel = level
     }
+    guard let state = event.state, seq >= cast.fileSeq, loaded else { return }
+    switch state {
+    case "ended":
+      let ended = movie?.id
+      finishEpisode()
+      if movie?.id == ended {
+        finishCast(pause: true)
+        message("投屏播放完毕", "tv")
+      }
+      return
+    case "stopped":
+      finishCast(pause: true)
+      message("电视已停止播放", "tv")
+      return
+    case "buffering", "reconnecting":
+      let trouble = state == "buffering" ? "正在缓冲" : "正在重新连接"
+      if castTrouble != trouble { castTrouble = trouble }
+      return
+    default: break
+    }
+    if castTrouble != nil { castTrouble = nil }
+    guard seq == cast.seq else { return }
     if !castReady { castReady = true }
     atEnd = false
     if paused != (state == "paused") { paused = state == "paused" }
-    if !dragging, cast?.pendingSeek == nil, let position = event.position,
+    if !dragging, cast.pendingSeek == nil, let position = event.position,
       position.isFinite, position >= 0
     {
       elapsed = duration > 0 ? min(duration, position) : position
@@ -186,15 +260,78 @@ extension Playback {
     }
   }
 
-  func castCommand(_ action: String, value: Double = 0) {
-    struct Command: Encodable { let action: String, value: Double }
-    guard let cast, castReady else { return }
+  private func send(_ action: String, _ command: (String, Int) -> CastCommand) {
+    guard let cast else { return }
+    cast.seq += 1
     do {
-      try cast.helper.send(Command(action: action, value: value))
+      try cast.helper.send(command(action, cast.seq))
     } catch {
       finishCast(pause: true)
       shelf.message = "投屏连接已中断。"
     }
+  }
+
+  func castCommand(_ action: String, value: Double = 0) {
+    guard castReady else { return }
+    send(action) { CastCommand(action: $0, value: value, seq: $1) }
+  }
+
+  func toggleTV() {
+    guard castReady else { return }
+    castCommand(paused ? "play" : "pause")
+    paused.toggle()
+  }
+
+  func setTVVolume(_ value: Double) {
+    guard let cast, castReady, var level = castLevel else { return }
+    let target = Int(min(Double(level.max), max(0, value)).rounded())
+    guard target != level.value || level.muted else { return }
+    if level.muted { muteTV() }
+    level.muted = false
+    level.value = target
+    castLevel = level
+    guard !cast.pendingVolume else { return }
+    // Sends the newest value of a drag a few times a second.
+    cast.pendingVolume = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, weak cast] in
+      guard let self, let cast, self.cast === cast else { return }
+      cast.pendingVolume = false
+      guard let level = self.castLevel else { return }
+      self.castCommand("volume", value: Double(level.value))
+      cast.volumeSeq = cast.seq
+    }
+  }
+
+  func muteTV() {
+    guard let cast, castReady, let level = castLevel else { return }
+    castCommand("mute", value: level.muted ? 0 : 1)
+    cast.volumeSeq = cast.seq
+    castLevel?.muted.toggle()
+  }
+
+  // `amount` is a share of the TV's scale. Small scroll steps add up.
+  func nudgeTVVolume(_ amount: Double) {
+    guard let cast, castReady, let level = castLevel else {
+      showTVVolume()
+      return
+    }
+    cast.scrolled += amount * Double(level.max)
+    let steps = cast.scrolled.rounded(.towardZero)
+    guard steps != 0 else { return }
+    cast.scrolled -= steps
+    setTVVolume(Double(level.value) + steps)
+    showTVVolume()
+  }
+
+  func showTVVolume() {
+    guard castReady, let level = castLevel else {
+      message(castReady ? "请使用电视遥控器调整音量" : "正在连接电视", "tv")
+      return
+    }
+    message(
+      level.muted ? "电视已静音" : "电视音量 \(level.value)",
+      level.muted || level.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+      level: level.muted ? 0 : Double(level.value) / Double(level.max))
   }
 
   // A single trackpad swipe can otherwise enqueue dozens of SOAP requests.
@@ -227,6 +364,8 @@ extension Playback {
     cast.helper.close()
     self.cast = nil
     castReady = false
+    castTrouble = nil
+    castLevel = nil
     dragging = false
   }
 }

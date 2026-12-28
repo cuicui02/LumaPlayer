@@ -11,7 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,8 +23,16 @@ import (
 const transport = "urn:schemas-upnp-org:service:AVTransport:"
 const renderer = "urn:schemas-upnp-org:device:MediaRenderer:1"
 
+const rendering = "urn:schemas-upnp-org:service:RenderingControl:"
+const connection = "urn:schemas-upnp-org:service:ConnectionManager:"
+
+type service struct{ Type, Control, Info string }
+
+// ID stays the same when a TV restarts on another port or address. Volume and
+// Formats are optional services, absent on some receivers.
 type device struct {
-	Name, Address, Local, Control, Service string
+	ID, Name, Address, Local, Control, Service string
+	Volume, Formats                            *service
 }
 
 func private(ip net.IP) bool {
@@ -45,7 +53,10 @@ func endpoint(base *url.URL, ref, peer string) *url.URL {
 
 // Keep the UDP sender address. A LOCATION header alone is not proof that the
 // responder owns an HTTP endpoint. Bind multicast explicitly on multi-NIC Macs.
-type searchSocket struct{ lan *net.IPNet }
+type searchSocket struct {
+	lan   *net.IPNet
+	found func(*url.URL)
+}
 
 func (s searchSocket) DoWithContext(req *http.Request, count int) ([]*http.Response, error) {
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: s.lan.IP})
@@ -74,20 +85,26 @@ func (s searchSocket) DoWithContext(req *http.Request, count int) ([]*http.Respo
 	if err != nil {
 		return nil, err
 	}
+	// Receivers spread their replies over MX seconds. A home has few of them.
+	req.Header["MX"] = []string{"1"}
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "%s * HTTP/1.1\r\n", req.Method)
 	if err = req.Header.Write(&buf); err != nil {
 		return nil, err
 	}
 	buf.WriteString("\r\n")
-	for i := 0; i < count; i++ {
-		if i > 0 {
-			time.Sleep(180 * time.Millisecond)
-		}
-		if _, err = c.WriteToUDP(buf.Bytes(), dst); err != nil {
-			return nil, err
-		}
+	if _, err = c.WriteToUDP(buf.Bytes(), dst); err != nil {
+		return nil, err
 	}
+	// Repeats cover lost packets and TVs that need a moment to wake their network.
+	go func() {
+		for i := 1; i < count; i++ {
+			time.Sleep(time.Duration(i) * 400 * time.Millisecond)
+			if _, err := c.WriteToUDP(buf.Bytes(), dst); err != nil {
+				return
+			}
+		}
+	}()
 	var replies []*http.Response
 	var packet [8192]byte
 	for len(replies) < 256 {
@@ -100,6 +117,9 @@ func (s searchSocket) DoWithContext(req *http.Request, count int) ([]*http.Respo
 		}
 		if r := s.reply(req, packet[:n], from.IP); r != nil {
 			replies = append(replies, r)
+			if u, err := r.Location(); err == nil {
+				s.found(u)
+			}
 		}
 	}
 	return replies, nil
@@ -121,14 +141,19 @@ func (s searchSocket) reply(req *http.Request, packet []byte, peer net.IP) *http
 	if validService(r.Header.Get("ST")) && len(req.Header["ST"]) == 1 && req.Header["ST"][0] == transport+"1" {
 		r.Header.Set("ST", transport+"1")
 	}
+	if st := req.Header["ST"]; len(st) != 1 || r.Header.Get("ST") != st[0] {
+		return nil
+	}
 	return r
 }
 
 type description struct {
+	ID       string `xml:"UDN"`
 	Name     string `xml:"friendlyName"`
 	Services []struct {
 		Type    string `xml:"serviceType"`
 		Control string `xml:"controlURL"`
+		Info    string `xml:"SCPDURL"`
 	} `xml:"serviceList>service"`
 	Children []description `xml:"deviceList>device"`
 }
@@ -155,18 +180,31 @@ func parseDevices(data io.Reader, location *url.URL, local string) []device {
 	for len(queue) > 0 {
 		d := queue[0]
 		queue = append(queue[1:], d.Children...)
+		item := device{ID: strings.TrimSpace(d.ID), Name: strings.Join(strings.Fields(d.Name), " "), Address: host, Local: local}
+		if item.Name == "" || len(item.Name) > 256 {
+			item.Name = "DLNA " + host
+		}
 		for _, svc := range d.Services {
 			t := strings.TrimSpace(svc.Type)
 			u := endpoint(base, svc.Control, host)
-			if !validService(t) || u == nil {
+			if u == nil {
 				continue
 			}
-			name := strings.Join(strings.Fields(d.Name), " ")
-			if name == "" || len(name) > 256 {
-				name = "DLNA " + host
+			extra := &service{Type: t, Control: u.String()}
+			if info := endpoint(base, svc.Info, host); info != nil {
+				extra.Info = info.String()
 			}
-			result = append(result, device{name, host, local, u.String(), t})
-			break
+			switch {
+			case validService(t) && item.Control == "":
+				item.Control, item.Service = u.String(), t
+			case strings.HasPrefix(t, rendering):
+				item.Volume = extra
+			case strings.HasPrefix(t, connection):
+				item.Formats = extra
+			}
+		}
+		if item.Control != "" {
+			result = append(result, item)
 		}
 	}
 	return result
@@ -182,16 +220,47 @@ func client(local string) *http.Client {
 	}
 }
 
-func discover() ([]device, error) {
+// Calls found with the whole list each time a receiver turns up, so the picker
+// does not have to wait for the slowest one.
+func discover(found func([]device)) error {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	found := map[string]device{}
+	list := []device{}
 	seen := map[string]bool{}
 	scanned := false
+	inspect := func(u *url.URL, local string) {
+		c := client(local)
+		defer c.CloseIdleConnections()
+		var devices []device
+		resp, err := c.Get(u.String())
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				devices = parseDevices(resp.Body, u, local)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			delete(seen, u.String()) // The next reply tries again.
+			return
+		}
+		added := false
+		for _, d := range devices {
+			if !slices.ContainsFunc(list, func(o device) bool { return o.Control == d.Control }) {
+				list = append(list, d)
+				added = true
+			}
+		}
+		if added {
+			slices.SortFunc(list, func(a, b device) int { return strings.Compare(a.Name+a.Control, b.Name+b.Control) })
+			found(list)
+		}
+	}
 	for _, iface := range ifaces {
 		if iface.Flags&(net.FlagUp|net.FlagMulticast) != net.FlagUp|net.FlagMulticast ||
 			iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
@@ -203,55 +272,30 @@ func discover() ([]device, error) {
 			if !ok || !private(lan.IP) {
 				continue
 			}
+			socket := searchSocket{lan, func(u *url.URL) {
+				mu.Lock()
+				defer mu.Unlock()
+				if !seen[u.String()] && len(seen) < 48 {
+					seen[u.String()] = true
+					wg.Go(func() { inspect(u, lan.IP.String()) })
+				}
+			}}
 			for _, target := range []string{renderer, transport + "1"} {
 				wg.Go(func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 2400*time.Millisecond)
+					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 					defer cancel()
-					responses, err := ssdp.RawSearch(ctx, searchSocket{lan}, target, 2)
-					if err != nil {
-						return
+					if _, err := ssdp.RawSearch(ctx, socket, target, 3); err == nil {
+						mu.Lock()
+						scanned = true
+						mu.Unlock()
 					}
-					mu.Lock()
-					scanned = true
-					for _, r := range responses {
-						u, err := r.Location()
-						if err != nil || seen[u.String()] || len(seen) >= 48 {
-							continue
-						}
-						seen[u.String()] = true
-						wg.Go(func() {
-							local := lan.IP.String()
-							c := client(local)
-							defer c.CloseIdleConnections()
-							resp, err := c.Get(u.String())
-							if err != nil {
-								return
-							}
-							defer resp.Body.Close()
-							if resp.StatusCode != http.StatusOK {
-								return
-							}
-							devices := parseDevices(resp.Body, u, local)
-							mu.Lock()
-							defer mu.Unlock()
-							for _, d := range devices {
-								found[d.Control] = d
-							}
-						})
-					}
-					mu.Unlock()
 				})
 			}
 		}
 	}
 	wg.Wait()
 	if !scanned {
-		return nil, errors.New("请连接局域网，并在系统设置中允许 Luma 访问本地网络。")
+		return errors.New("请连接局域网，并在系统设置中允许 Luma 访问本地网络。")
 	}
-	list := []device{}
-	for _, d := range found {
-		list = append(list, d)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-	return list, nil
+	return nil
 }

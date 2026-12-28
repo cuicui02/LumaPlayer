@@ -9,6 +9,8 @@ struct Toast: Equatable { var text: String, symbol: String?, level: Double? }
 final class PlayClock: ObservableObject {
   @Published var elapsed = 0.0
   @Published var duration = 0.0
+  @Published var preview: Double?
+  var position: Double { preview ?? elapsed }
 }
 final class Playback: ObservableObject {
   let clock = PlayClock()
@@ -29,6 +31,9 @@ final class Playback: ObservableObject {
   @Published var movie: Movie?
   @Published var cast: CastSession?
   @Published var castReady = false
+  @Published var castTrouble: String?
+  @Published var castLevel: CastLevel?
+  private var keepsCast = false
   @Published var controls = false
   @Published private(set) var videoAspect: CGFloat = 0
   var barHeight: CGFloat { normalFrame == nil ? 66 : 40 }
@@ -60,10 +65,17 @@ final class Playback: ObservableObject {
   @Published var chapters = [Chapter]()
   @Published var popup: String?
   @Published var next: Movie?
+  @Published var previous: Movie?
   @Published var loaded = false
-  @Published var dragging = false
+  var dragging: Bool {
+    get { clock.preview != nil }
+    set {
+      if newValue != dragging { clock.preview = newValue ? elapsed : nil }
+    }
+  }
   @Published var lastSkip: Double?
   var atEnd = false
+  private var announceEpisode = false
   var hideAt = Date.distantPast, toastUntil = Date.distantPast, lastSave = Date()
   var edgeEntered: Date?, pointerInBar = false
   var timer: Timer?
@@ -129,9 +141,20 @@ final class Playback: ObservableObject {
       setVolume(0)
     }
   }
-  func start(_ m: Movie) {
-    guard fm.isReadableFile(atPath: m.path) else {
-      shelf.message = "找不到影片，请确认文件位置或外接磁盘。"
+  // Moves to another episode without leaving the TV. Opening a film any other
+  // way brings playback back to this Mac.
+  func switchEpisode(_ m: Movie) {
+    keepsCast = cast != nil
+    start(m)
+    keepsCast = false
+  }
+  func start(_ requested: Movie) {
+    guard let m = shelf.playable(requested) else {
+      if shelf.library.contains(where: { $0.id == requested.id }) {
+        shelf.missingMovie = shelf.current(requested)
+      } else {
+        shelf.message = "找不到影片，请确认文件位置或外接磁盘。"
+      }
       return
     }
     madeVideo = true
@@ -141,7 +164,7 @@ final class Playback: ObservableObject {
     }
     release(false)
     record()
-    endSharing()
+    if keepsCast { pauseSharing() } else { endSharing() }
     _ = video.poll()
     if loaded {
       if geometry.crop != "无" || geometry.fill || geometry.rotate != 0 || geometry.zoom != 1
@@ -157,6 +180,7 @@ final class Playback: ObservableObject {
     switchingDecoder = false
     loaded = false
     atEnd = false
+    announceEpisode = false
     paused = false
     dragging = false
     toast = nil
@@ -172,13 +196,11 @@ final class Playback: ObservableObject {
     // Decoding covers would compete with the movie. They resume in the library.
     shelf.thumbs.isSuspended = true
     let sequence = shelf.episodes(m)
-    if m.series, let i = sequence.firstIndex(where: { $0.id == m.id }), i + 1 < sequence.count {
-      next = sequence[i + 1]
-    } else {
-      next = nil
-    }
+    let index = m.series ? sequence.firstIndex { $0.id == m.id } : nil
+    next = index.flatMap { $0 + 1 < sequence.count ? sequence[$0 + 1] : nil }
+    previous = index.flatMap { $0 > 0 ? sequence[$0 - 1] : nil }
     speed = shelf.data.rates[m.folder] ?? 1
-    set("pause", "no")
+    set("pause", keepsCast ? "yes" : "no")
     set("speed", String(speed))
     set("volume", String(volume))
     set("aid", "auto")
@@ -208,10 +230,19 @@ final class Playback: ObservableObject {
   func onLoad() {
     guard let m = movie, read("path") == m.path else { return }
     loaded = true
+    if announceEpisode {
+      announceEpisode = false
+      message("正在播放 " + m.number, "forward.end.fill")
+    }
     updateVideoAspect()
     duration = number("duration")
     updateDisplay(force: true)
-    if !switchingDecoder && m.ongoing { seek(max(0, m.progress - (shelf.data.rewind ? 3 : 0))) }
+    let resume = m.ongoing ? max(0, m.progress - (shelf.data.rewind ? 3 : 0)) : 0
+    if cast != nil {
+      castEpisode(m, from: resume)
+    } else if !switchingDecoder && m.ongoing {
+      seek(resume)
+    }
     switchingDecoder = false
     hasVideo = false
     var a = [Track]()
@@ -271,28 +302,39 @@ final class Playback: ObservableObject {
         NSCursor.setHiddenUntilMouseMoves(true)
       }
     }
-    guard loaded, !dragging else { return }
+    guard loaded, !dragging, !atEnd else { return }
     if read("seeking") == "yes" { return }
     elapsed = number("time-pos")
     if duration <= 0 { duration = number("duration") }
     if read("eof-reached") == "yes" {
-      if !atEnd {
-        atEnd = true
-        paused = true
-        record()
-        if let next, shelf.data.autoplay {
-          start(next)
-          message("正在播放 " + next.number, "forward.end.fill")
-          return
-        }
-        reveal(2)
-      }
+      finishEpisode()
       return
     }
     if !paused {
       if now.timeIntervalSince(lastSave) > 8 { record() }
       skipChapter()
     }
+  }
+  func finishEpisode(skippedEnding: Bool = false) {
+    atEnd = true
+    paused = true
+    if duration > 0 { elapsed = duration }
+    if let next, shelf.data.autoplay {
+      // start records the outgoing episode before it opens the next file.
+      switchEpisode(next)
+      guard let movie else { return }
+      if movie.id == next.id {
+        announceEpisode = true
+        return
+      }
+    }
+    if skippedEnding {
+      set("pause", "yes")
+      _ = video.send(["seek", String(duration), "absolute+exact"])
+      message("已跳过片尾，按 U 撤回", "forward.end.fill")
+    }
+    record()
+    reveal(2)
   }
   func skipChapter() {
     guard duration > 0 else { return }
@@ -309,11 +351,11 @@ final class Playback: ObservableObject {
         && ["ed", "outro", "ending", "片尾", "片尾曲"].contains(s)
       if intro || outro {
         skipped.insert(i)
+        lastSkip = c.start
         if end >= duration {
-          if let next, shelf.data.autoplay { start(next) }
+          finishEpisode(skippedEnding: true)
           return
         }
-        lastSkip = c.start
         seek(end)
         message(intro ? "已跳过片头，按 U 撤回" : "已跳过片尾，按 U 撤回", "forward.end.fill")
         return
@@ -322,8 +364,13 @@ final class Playback: ObservableObject {
   }
   func undo() {
     if let lastSkip {
+      let resume = atEnd
       seek(lastSkip)
       self.lastSkip = nil
+      if resume {
+        toggle()
+        record()
+      }
     }
   }
   func record() {
@@ -338,6 +385,7 @@ final class Playback: ObservableObject {
   }
   func back() {
     release(false)
+    dragging = false
     record()
     endSharing()
     timer?.invalidate()
@@ -390,7 +438,7 @@ final class Playback: ObservableObject {
   }
   func toggle() {
     if cast != nil {
-      castCommand(paused ? "play" : "pause")
+      toggleTV()
       return
     }
     if atEnd {
@@ -407,9 +455,20 @@ final class Playback: ObservableObject {
       hideAt = Date().addingTimeInterval(0.65)
     }
   }
+  private var canSeek: Bool { loaded && duration > 0 && (cast == nil || castReady) }
+  func previewSeek(_ t: Double) {
+    guard canSeek else { return }
+    let position = max(0, min(duration, t))
+    if clock.preview != position { clock.preview = position }
+  }
+  func commitSeek(_ t: Double) {
+    guard dragging else { return }
+    dragging = false
+    seek(t)
+    reveal()
+  }
   func seek(_ t: Double) {
-    guard loaded, duration > 0 else { return }
-    guard cast == nil || castReady else { return }
+    guard canSeek else { return }
     elapsed = max(0, min(duration - 0.05, t))
     atEnd = false
     if cast != nil {
@@ -461,8 +520,14 @@ final class Playback: ObservableObject {
         if !e.isARepeat { toggle() }
         return true
       case 124: jump(5); return true
-      case 125, 126, 46:
-        message("请使用电视遥控器调整音量", "tv")
+      case 125, 126:
+        nudgeTVVolume(k == 125 ? -0.02 : 0.02)
+        return true
+      case 46:
+        if !e.isARepeat {
+          muteTV()
+          showTVVolume()
+        }
         return true
       case 30, 33, 42, 32: return true
       default: break

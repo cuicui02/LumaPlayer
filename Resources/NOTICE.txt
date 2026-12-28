@@ -1,4 +1,4 @@
-Luma 2.4.0 • 光影
+Luma 2.5.0 • 光影
 Local Apple Silicon build. SwiftUI / AppKit / libmpv.
 The application source is supplied with this build under GPLv3. See LICENSE.
 The bundled dynamic libraries are unmodified copies from the local IINA 1.5.2 build (184).

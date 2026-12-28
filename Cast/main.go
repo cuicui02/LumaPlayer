@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,23 +20,34 @@ import (
 	"github.com/huin/goupnp/soap"
 )
 
-type request struct {
-	Device             device
+type media struct {
 	File, Title        string
 	Position, Duration float64
 }
+type request struct {
+	Device device
+	media
+}
+
+// Seq counts the player's commands. Events carry the last one applied, so the
+// player can tell a report that predates its latest command.
 type command struct {
 	Action string
 	Value  float64
+	Seq    int
+	media
 }
 type event struct {
 	Devices  []device `json:"devices,omitempty"`
 	State    string   `json:"state,omitempty"`
 	Position *float64 `json:"position,omitempty"`
+	Volume   *level   `json:"volume,omitempty"`
+	Seq      int      `json:"seq,omitempty"`
 	Notice   string   `json:"notice,omitempty"`
 	Error    string   `json:"error,omitempty"`
 }
 
+// One service of the TV, such as AVTransport or RenderingControl.
 type tv struct {
 	client  *soap.SOAPClient
 	service string
@@ -56,15 +68,17 @@ func (t boundedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-func newTV(d device) (*tv, error) {
-	u := endpoint(&url.URL{}, d.Control, d.Address)
+func newTV(d device, s service) (*tv, error) {
+	u := endpoint(&url.URL{}, s.Control, d.Address)
 	local, peer := net.ParseIP(d.Local), net.ParseIP(d.Address)
-	if u == nil || !validService(d.Service) || !(private(local) && private(peer) || local.IsLoopback() && peer.IsLoopback()) {
+	known := validService(s.Type) || strings.HasPrefix(s.Type, rendering) || strings.HasPrefix(s.Type, connection)
+	if u == nil || !known || !(private(local) && private(peer) || local.IsLoopback() && peer.IsLoopback()) {
 		return nil, errors.New("设备地址不可用，请重新搜索。")
 	}
 	c := client(d.Local)
+	c.Timeout = 0 // Set for each action in call.
 	c.Transport = boundedTransport{c.Transport}
-	return &tv{&soap.SOAPClient{EndpointURL: *u, HTTPClient: *c}, d.Service}, nil
+	return &tv{&soap.SOAPClient{EndpointURL: *u, HTTPClient: *c}, s.Type}, nil
 }
 
 var instance = struct{ InstanceID string }{"0"}
@@ -73,6 +87,13 @@ func (t *tv) call(ctx context.Context, action string, in, out any) error {
 	if in == nil {
 		in = &instance
 	}
+	// Loading or seeking may answer only once the TV has read part of the file.
+	limit := 10 * time.Second
+	if strings.HasPrefix(action, "Get") {
+		limit = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	return t.client.PerformActionCtx(ctx, t.service, action, in, out)
 }
 
@@ -90,23 +111,34 @@ func (t *tv) seek(ctx context.Context, seconds float64) error {
 	return err
 }
 
-func (t *tv) load(ctx context.Context, s *stream, r request) error {
-	args := struct{ InstanceID, CurrentURI, CurrentURIMetaData string }{"0", s.uri, s.metadata(r.Title, r.Duration)}
-	err := t.call(ctx, "SetAVTransportURI", &args, nil)
-	var fault *soap.SOAPFaultError
-	if errors.As(err, &fault) {
-		if fault.Detail.UPnPError.Errorcode == 701 {
+func (t *tv) load(ctx context.Context, s *stream, m media) error {
+	args := struct{ InstanceID, CurrentURI, CurrentURIMetaData string }{"0", s.uri, s.metadata(m.Title, m.Duration)}
+	var err error
+	for range 3 {
+		if err = t.call(ctx, "SetAVTransportURI", &args, nil); err == nil || ctx.Err() != nil {
+			return err
+		}
+		var fault *soap.SOAPFaultError
+		if !errors.As(err, &fault) {
+			return err
+		}
+		if code := fault.Detail.UPnPError.Errorcode; code == 701 || code == 705 {
 			// Some renderers only accept a replacement while STOPPED.
-			if t.call(ctx, "Stop", nil, nil) != nil {
-				return err
-			}
+			t.call(ctx, "Stop", nil, nil)
+			pause(ctx, 300*time.Millisecond)
 		} else {
 			// Older receivers sometimes reject DIDL-Lite even for playable files.
 			args.CurrentURIMetaData = ""
 		}
-		err = t.call(ctx, "SetAVTransportURI", &args, nil)
 	}
 	return err
+}
+
+func pause(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
 }
 
 func parseTime(v string) *float64 {
@@ -126,151 +158,19 @@ func parseTime(v string) *float64 {
 
 type position struct{ TrackURI, RelTime, AbsTime string }
 
-func (p position) foreign(uri string) bool {
+func (p position) foreign(own ...string) bool {
 	path := strings.TrimSpace(p.TrackURI)
-	return strings.HasPrefix(path, "http") && path != uri
+	return strings.HasPrefix(path, "http") && !slices.Contains(own, path)
 }
 
-func (t *tv) stop(uri string) {
+func (t *tv) stop(own ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
 	defer cancel()
 	var p position
-	if t.call(ctx, "GetPositionInfo", nil, &p) == nil && p.foreign(uri) {
+	if t.call(ctx, "GetPositionInfo", nil, &p) == nil && p.foreign(own...) {
 		return
 	}
 	t.call(ctx, "Stop", nil, nil)
-}
-
-func cast(ctx context.Context, r request, commands <-chan command, emit func(event)) error {
-	t, err := newTV(r.Device)
-	if err != nil {
-		return err
-	}
-	s, err := openStream(r.Device.Local, r.Device.Address, r.File)
-	if err != nil {
-		return err
-	}
-	owned := false
-	defer func() {
-		s.close()
-		if owned {
-			t.stop(s.uri)
-		}
-	}()
-	if t.load(ctx, s, r) != nil {
-		return errors.New("电视无法载入影片，请确认已开启 DLNA 并支持该格式。")
-	}
-	owned = true
-	if t.play(ctx) != nil {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(600 * time.Millisecond):
-		}
-		if t.play(ctx) != nil {
-			return errors.New("电视未能开始播放，请检查影片编码或重试。")
-		}
-	}
-
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	lastActive := time.Now()
-	connected := false
-	failures, stops := 0, 0
-	last := r.Position
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case cmd := <-commands:
-			var err error
-			switch cmd.Action {
-			case "play":
-				err = t.play(ctx)
-			case "pause":
-				err = t.call(ctx, "Pause", nil, nil)
-			case "seek":
-				err = t.seek(ctx, cmd.Value)
-			default:
-				continue
-			}
-			if err != nil {
-				emit(event{Notice: "电视未执行操作，请稍后重试或使用遥控器。"})
-			}
-		case <-tick.C:
-		}
-		var info struct{ CurrentTransportState string }
-		err := t.call(ctx, "GetTransportInfo", nil, &info)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if !connected && time.Since(lastActive) > 18*time.Second {
-			return errors.New("电视没有开始读取影片，请检查防火墙、网络和电视支持的格式。")
-		}
-		if err != nil {
-			failures++
-			if failures >= 4 {
-				return errors.New("与电视的连接已中断，可从上次进度继续。")
-			}
-			continue
-		}
-		failures = 0
-		state := strings.TrimSpace(info.CurrentTransportState)
-		switch state {
-		case "STOPPED", "NO_MEDIA_PRESENT":
-			if !connected {
-				continue
-			}
-			stops++
-			if stops < 2 {
-				continue
-			}
-			owned = false
-			if r.Duration > 0 && last >= r.Duration-2 {
-				emit(event{State: "ended"})
-			} else {
-				emit(event{State: "stopped"})
-			}
-			return nil
-		case "PLAYING", "PAUSED_PLAYBACK", "PAUSED":
-			stops = 0
-		default:
-			if connected && time.Since(lastActive) > 45*time.Second {
-				return errors.New("电视长时间未恢复播放，请检查网络后重新投屏。")
-			}
-			continue
-		}
-		if !s.requested.Load() {
-			continue
-		}
-		lastActive = time.Now()
-		update := event{State: "playing"}
-		if state != "PLAYING" {
-			update.State = "paused"
-		}
-		var p position
-		if t.call(ctx, "GetPositionInfo", nil, &p) == nil && p.foreign(s.uri) {
-			owned = false
-			emit(event{State: "stopped"})
-			return nil
-		}
-		if !connected && r.Position >= 1 && t.seek(ctx, r.Position) == nil {
-			update.Position = &r.Position
-		} else {
-			if !connected && r.Position >= 1 {
-				update.Notice = "电视暂不支持跳转，将从头播放。"
-			}
-			update.Position = parseTime(p.RelTime)
-			if update.Position == nil {
-				update.Position = parseTime(p.AbsTime)
-			}
-		}
-		if update.Position != nil {
-			last = *update.Position
-		}
-		connected = true
-		emit(update)
-	}
 }
 
 func main() {
@@ -282,11 +182,8 @@ func main() {
 		}
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--discover" {
-		list, err := discover()
-		if err != nil {
+		if err := discover(func(list []device) { emit(event{Devices: list}) }); err != nil {
 			emit(event{Error: err.Error()})
-		} else {
-			emit(event{Devices: list})
 		}
 		return
 	}

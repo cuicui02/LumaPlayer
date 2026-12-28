@@ -11,6 +11,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
   private var hideCorner: DispatchWorkItem?
   @Published private var cornerActive = false
   private var systemTitlebar = false
+  private var chromeObservers = [NSObjectProtocol]()
+
+  private var inPlayer = false
+
+  // Centers the window buttons on the navigation row. Over a movie they stay in the corner,
+  // inside the black band above the picture. AppKit puts them back whenever it
+  // lays out the titlebar, so this also runs after each of those layouts.
+  private func placeWindowButtons() {
+    guard let win, !systemTitlebar, !win.styleMask.contains(.fullScreen),
+      let bar = win.standardWindowButton(.closeButton)?.superview?.superview
+    else { return }
+    let height: CGFloat = inPlayer ? 32 : LumaTheme.navHeight
+    let left: CGFloat = inPlayer ? 12 : 20
+    let frame = NSRect(x: 0, y: win.frame.height - height, width: win.frame.width, height: height)
+    if bar.frame != frame { bar.frame = frame }
+    let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+    for (i, kind) in kinds.enumerated() {
+      guard let button = win.standardWindowButton(kind) else { continue }
+      let origin = NSPoint(
+        x: left + CGFloat(i) * 20, y: ((height - button.frame.height) / 2).rounded())
+      if button.frame.origin != origin { button.setFrameOrigin(origin) }
+    }
+  }
+
+  private func watchTitlebar() {
+    guard let close = win.standardWindowButton(.closeButton),
+      let bar = close.superview?.superview
+    else { return }
+    for view in [bar, close] {
+      view.postsFrameChangedNotifications = true
+      chromeObservers.append(
+        NotificationCenter.default.addObserver(
+          forName: NSView.frameDidChangeNotification, object: view, queue: nil
+        ) { [weak self] _ in self?.placeWindowButtons() })
+    }
+    placeWindowButtons()
+  }
 
   private var buttonRegion: NSRect {
     NSRect(x: 0, y: win.frame.height - 64, width: 180, height: 64)
@@ -84,14 +121,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     win.setFrameAutosaveName("Cinema")
     p.window = win
     menu()
+    watchTitlebar()
     trackWindowButtons()
     observer = p.$movie.combineLatest(p.$controls, $cornerActive).sink {
       [weak self] movie, controls, nearButtons in
       guard let self else { return }
       let title = movie?.label ?? "LUMA"
       if self.win.title != title { self.win.title = title }
+      self.inPlayer = movie != nil
       if !self.systemTitlebar {
         self.showWindowButtons(movie == nil || controls || nearButtons)
+        self.placeWindowButtons()
       }
     }
     monitor = NSEvent.addLocalMonitorForEvents(matching: [
@@ -157,7 +197,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         p.seek(p.elapsed + e.scrollingDeltaX * (e.hasPreciseScrollingDeltas ? 0.09 : 1))
         p.showPosition(e.scrollingDeltaX < 0 ? "gobackward" : "goforward")
       } else if p.cast != nil {
-        p.message("请使用电视遥控器调整音量", "tv")
+        // Gentler than on this Mac. The living room hears every step.
+        p.nudgeTVVolume(e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 0.0012 : 0.01))
       } else {
         p.setVolume(p.volume + e.scrollingDeltaY * (e.hasPreciseScrollingDeltas ? 0.42 : 2))
         p.showVolume()
@@ -187,6 +228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     file.addItem(withTitle: "打开视频…", action: #selector(openFile), keyEquivalent: "o").target = self
     file.addItem(withTitle: "添加文件夹…", action: #selector(openFolder), keyEquivalent: "O").target =
       self
+    file.addItem(withTitle: "管理文件夹…", action: #selector(manageFolders), keyEquivalent: "")
+      .target = self
     file.addItem(withTitle: "返回片库", action: #selector(library), keyEquivalent: "l").target = self
     file.addItem(
       withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -218,7 +261,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     window.addItem(
       withTitle: "切换全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f"
     ).keyEquivalentModifierMask = [.control, .command]
+    let help = section("帮助")
+    help.addItem(withTitle: "快捷操作", action: #selector(showShortcuts), keyEquivalent: "/")
+      .target = self
     NSApp.mainMenu = main
+    NSApp.helpMenu = help
   }
   func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
     switch menuItem.action {
@@ -226,6 +273,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
       menuItem.title = p.cast == nil ? "投屏到电视…" : (p.castReady ? "停止投屏并切回本机" : "取消连接")
       return p.loaded
     case #selector(showVideo): return p.movie != nil && p.cast == nil
+    case #selector(showShortcuts): return win.attachedSheet == nil
+    case #selector(manageFolders):
+      return p.movie == nil && win.attachedSheet == nil && !shelf.library.isEmpty
     case #selector(library): return p.movie != nil
     case #selector(search), #selector(showTab): return p.movie == nil && win.attachedSheet == nil
     case #selector(smallWindow): return p.movie != nil && p.cast == nil && !win.styleMask.contains(.fullScreen)
@@ -247,6 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     p.reveal()
   }
   @objc func search() { shelf.search() }
+  @objc func manageFolders() { shelf.showFolders() }
+  @objc func showShortcuts() {
+    if p.normalFrame != nil { p.floatWindow() }
+    p.popup = nil
+    shelf.showingShortcuts = true
+  }
   @objc func showTab(_ sender: NSMenuItem) {
     shelf.endSearch()
     shelf.report = nil
@@ -264,6 +320,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
       shelf.add(urls, play: p.start)
     }
   }
+  func applicationDidBecomeActive(_ n: Notification) {
+    #if !TEST
+      if win != nil && p.movie == nil { shelf.checkLocations() }
+    #endif
+  }
   func applicationDidResignActive(_ n: Notification) {
     p.popup = nil
     p.resign()
@@ -274,7 +335,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     p.resign()
   }
   func windowDidChangeScreen(_ notification: Notification) { if p.loaded { p.updateDisplay() } }
-  func windowDidResize(_ notification: Notification) { trackWindowButtons() }
+  // Runs once per event that touches the window, after any titlebar layout it caused.
+  func windowDidUpdate(_ notification: Notification) { placeWindowButtons() }
+  func windowDidResize(_ notification: Notification) {
+    placeWindowButtons()
+    trackWindowButtons()
+  }
   func windowWillEnterFullScreen(_ notification: Notification) {
     systemTitlebar = true
     p.fullscreen = true
@@ -285,12 +351,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     systemTitlebar = false
     p.fullscreen = false
     resetCorner()
+    placeWindowButtons()
     trackWindowButtons()
   }
   func windowDidFailToEnterFullScreen(_ window: NSWindow) {
     systemTitlebar = false
     p.fullscreen = false
     resetCorner()
+    placeWindowButtons()
   }
   func windowDidMiniaturize(_ n: Notification) {
     resetCorner()

@@ -27,6 +27,7 @@ enum LibrarySort: String, CaseIterable {
 }
 
 struct ImportReport {
+  let id = UUID()
   let ids: Set<String>
   let summary: String
 
@@ -44,36 +45,73 @@ struct ImportReport {
   }
 }
 
+private struct LibraryQuery {
+  private static let episodePattern = #/(?:^|\s)s([0-9]{1,2})e([0-9]{1,4})$/#
+  let text: String
+  var season: Int?
+  var episode: Int?
+
+  static func fold(_ text: String) -> String {
+    var result = text.folding(
+      options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    result.makeContiguousUTF8()
+    return result
+  }
+
+  init(_ query: String) {
+    let term = Self.fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
+    // Resolve a separate season/episode token against edited metadata, even for "03.mp4".
+    if let match = term.firstMatch(of: Self.episodePattern) {
+      season = Int(match.1)
+      episode = Int(match.2)
+      text = term[..<match.range.lowerBound].trimmingCharacters(in: .whitespaces)
+    } else {
+      text = term
+    }
+  }
+}
+
 // A group always owns its full membership, even when a search matches only one episode.
-struct LibraryEntry: Identifiable {
+final class LibraryEntry: Identifiable {
   let items: [Movie]
   let first: Movie
-  let addedIndex: Int
+  let id: String
   let lastPlayed: Double
   let completed: Int
   let seasons: [Int]
   let next: Movie
   let grouped: Bool
-  var id: String { grouped ? first.group : first.id }
-  var state: WatchState {
-    if completed == items.count { return .done }
-    return completed > 0 || items.contains(where: \.ongoing) ? .watching : .new
+  let state: WatchState
+  // Entries are immutable snapshots. Build search strings only when someone searches.
+  fileprivate lazy var searchTitle = LibraryQuery.fold(first.title)
+  fileprivate lazy var searchText = items.map { movie in
+    let compact = movie.series ? "\n第\(movie.season)季第\(movie.episode)集" : ""
+    return LibraryQuery.fold(movie.label + "\n" + movie.fileName + compact)
   }
   var subtitle: String {
     if !grouped { return first.series ? first.number : first.badge }
     return "\(seasons.count) 季 · \(items.count) 集"
   }
 
-  init(_ movies: [Movie], index: Int = 0, group: Bool = true) {
+  init(_ movies: [Movie], group: Bool = true) {
     let sorted = movies.count > 1 ? movies.sorted(by: Movie.episodeOrder) : movies
     items = sorted
     first = sorted[0]
     grouped = group && sorted[0].series
-    addedIndex = index
+    id = grouped ? first.group : first.id
+    if sorted.count == 1 {
+      seasons = [first.season]
+      lastPlayed = first.touched
+      completed = first.watched ? 1 : 0
+      state = first.watched ? .done : first.ongoing ? .watching : .new
+      next = first
+      return
+    }
     seasons = Set(sorted.map(\.season)).sorted()
     lastPlayed = sorted.map(\.touched).max() ?? 0
     completed = sorted.filter(\.watched).count
     let latest = sorted.filter { $0.ongoing || $0.watched }.max { $0.touched < $1.touched }
+    state = completed == sorted.count ? .done : latest == nil ? .new : .watching
     if let latest, latest.ongoing {
       next = latest
     } else if let latest, let i = sorted.firstIndex(of: latest),
@@ -87,7 +125,7 @@ struct LibraryEntry: Identifiable {
 
   static func collect(_ films: [Movie], byFile: Bool = false) -> [LibraryEntry] {
     if byFile {
-      return films.enumerated().map { LibraryEntry([$0.element], index: $0.offset, group: false) }
+      return films.map { LibraryEntry([$0], group: false) }
     }
     var groups = [String: [Movie]]()
     var keys = [String]()
@@ -96,13 +134,11 @@ struct LibraryEntry: Identifiable {
       if groups[key] == nil { keys.append(key) }
       groups[key, default: []].append(m)
     }
-    return keys.enumerated().compactMap { index, key in
-      groups[key].map { LibraryEntry($0, index: index) }
-    }
+    return keys.compactMap { key in groups[key].map { LibraryEntry($0) } }
   }
 }
 
-struct LibraryBrowser {
+struct LibraryBrowser: Equatable {
   var tab: LibraryTab = .home
   var kind: LibraryKind = .all
   var status: WatchState = .all
@@ -112,6 +148,7 @@ struct LibraryBrowser {
   var imported: Set<String>?
   var sort: LibrarySort = .added
   var reverse = false
+  var effectiveSort: LibrarySort { byFile && sort == .count ? .name : sort }
 
   mutating func show(_ page: LibraryTab) {
     self = LibraryBrowser(tab: page, sort: sort, reverse: reverse)
@@ -121,28 +158,58 @@ struct LibraryBrowser {
     filter(LibraryEntry.collect(films, byFile: byFile))
   }
 
-  // `all` must have been collected with this browser's `byFile` setting.
-  func filter(_ all: [LibraryEntry]) -> [LibraryEntry] {
-    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    let matches = all.filter { entry in
-      if kind != .all && (kind == .shows) != entry.first.series { return false }
-      if status != .all && status != entry.state { return false }
-      return entry.items.contains { m in
-        if tab == .favorites && !m.favorite { return false }
-        if let folder, m.folder != folder { return false }
-        if let imported, !imported.contains(m.id) { return false }
-        return term.isEmpty || m.label.localizedStandardContains(term)
-          || m.fileName.localizedStandardContains(term)
-      }
+  private func matches(_ entry: LibraryEntry, at index: Int, _ term: LibraryQuery) -> Bool {
+    let m = entry.items[index]
+    if tab == .favorites && !m.favorite { return false }
+    if let folder, m.folder != folder { return false }
+    if let imported, !imported.contains(m.id) { return false }
+    if let episode = term.episode, !m.series || m.episode != episode || m.season != term.season {
+      return false
     }
-    let rows = matches.sorted { a, b in
-      switch sort {
-      case .added: return a.addedIndex < b.addedIndex
+    return term.text.isEmpty || entry.searchText[index].contains(term.text)
+  }
+
+  // A title hit needs no filename index unless another filter narrows the episodes.
+  private func matchesShow(_ entry: LibraryEntry, _ term: LibraryQuery) -> Bool {
+    entry.grouped && tab != .favorites && folder == nil && imported == nil && term.episode == nil
+      && !term.text.isEmpty && entry.searchTitle.contains(term.text)
+  }
+
+  func searchTarget(in entry: LibraryEntry) -> Movie? {
+    guard entry.grouped, !query.isEmpty else { return nil }
+    let term = LibraryQuery(query)
+    if entry.items.count > 1 && matchesShow(entry, term) { return nil }
+    let hits = entry.items.indices.lazy.filter { matches(entry, at: $0, term) }.prefix(2)
+    return hits.count == 1 ? hits.first.map { entry.items[$0] } : nil
+  }
+
+  func ordered(_ all: [LibraryEntry]) -> [LibraryEntry] {
+    let order = effectiveSort
+    // collect preserves insertion order in both views.
+    let rows = order == .added ? all : all.sorted { a, b in
+      switch order {
       case .played where a.lastPlayed != b.lastPlayed: return a.lastPlayed > b.lastPlayed
       case .count where a.items.count != b.items.count: return a.items.count > b.items.count
       default: return Movie.order(a.first, b.first)
       }
     }
     return reverse ? rows.reversed() : rows
+  }
+
+  func filter(_ all: [LibraryEntry]) -> [LibraryEntry] {
+    ordered(matching(all))
+  }
+
+  func matching(_ rows: [LibraryEntry]) -> [LibraryEntry] {
+    let term = LibraryQuery(query)
+    let checkFiles = tab == .favorites || folder != nil || imported != nil
+      || !term.text.isEmpty || term.episode != nil
+    if !checkFiles && kind == .all && status == .all { return rows }
+    return rows.filter { entry in
+      if kind != .all && (kind == .shows) != entry.first.series { return false }
+      if status != .all && status != entry.state { return false }
+      return !checkFiles || matchesShow(entry, term)
+        || entry.items.indices.contains { matches(entry, at: $0, term) }
+    }
   }
 }

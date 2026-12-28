@@ -16,9 +16,20 @@ func stamp(_ n: Double) -> String {
   return (n >= 3600 ? "\(n/3600):" : "") + String(format: "%02d:%02d", n / 60 % 60, n % 60)
 }
 
+// For covers and summaries, where seconds are noise.
+func span(_ seconds: Double) -> String {
+  let seconds = max(0, seconds.isFinite ? seconds : 0)
+  if seconds < 60 { return "\(Int(seconds)) 秒" }
+  let minutes = Int((seconds / 60).rounded())
+  if minutes < 60 { return "\(minutes) 分钟" }
+  return "\(minutes / 60) 小时" + (minutes % 60 == 0 ? "" : " \(minutes % 60) 分")
+}
+
 struct Movie: Codable, Identifiable, Equatable {
   var path: String
-  var id: String { path }
+  // Library records retain their identity across folder moves. Transient clips use the path.
+  var libraryID: String?
+  var id: String { libraryID ?? path }
   // Saying "not a directory" avoids a disk lookup, which can block on a sleeping drive.
   var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
   var title: String
@@ -37,14 +48,14 @@ struct Movie: Codable, Identifiable, Equatable {
   var watched: Bool { markedWatched == true || ratio >= 0.98 }
   var ongoing: Bool { progress > 2 && !watched }
   var seasonName: String { season == 0 ? "特别篇" : "第 \(season) 季" }
-  var group: String { series ? "show:" + title.lowercased() : path }
+  var group: String { series ? "show:" + title.lowercased() : id }
   var badge: String {
     let file = url.lastPathComponent.lowercased()
     if demo != nil { return "光影短片" }
     return [
       file.contains("2160") || file.contains("4k") ? "4K" : file.contains("1080") ? "1080p" : "",
       file.contains("hdr") ? "HDR" : "", url.pathExtension.uppercased(),
-    ].filter { !$0.isEmpty }.joined(separator: "    ")
+    ].filter { !$0.isEmpty }.joined(separator: " · ")
   }
   var artURL: URL? {
     if let demo { return Bundle.main.url(forResource: "Scene\(demo)", withExtension: "jpg") }
@@ -117,7 +128,8 @@ struct Movie: Codable, Identifiable, Equatable {
   static func order(_ a: Movie, _ b: Movie) -> Bool {
     if a.group != b.group {
       let order = a.title.localizedStandardCompare(b.title)
-      return order == .orderedSame ? a.group < b.group : order == .orderedAscending
+      if order != .orderedSame { return order == .orderedAscending }
+      return a.series == b.series ? a.path < b.path : !a.series
     }
     return episodeOrder(a, b)
   }
@@ -127,6 +139,7 @@ struct Movie: Codable, Identifiable, Equatable {
 }
 struct Catalog: Codable {
   var films: [Movie] = []
+  var folderLinks: [String: FolderLink]?
   var showNames: [String: String]?
   var rates: [String: Double] = [:]
   var intro = true, outro = false, rewind = true, autoplay = true
@@ -145,7 +158,7 @@ struct Catalog: Codable {
 }
 
 struct UndoNote: Identifiable {
-  let id = UUID()
+  let id: UUID
   let text: String
   let revert: () -> Void
 }
@@ -155,17 +168,25 @@ final class Shelf: ObservableObject {
     didSet {
       groupCache = nil
       fileCache = nil
+      rowCache = nil
       folderCache = nil
     }
   }
   // Views ask for these on every refresh, so rebuild them only after a change.
   private var groupCache: [LibraryEntry]?
   private var fileCache: [LibraryEntry]?
+  private var rowCache: (browser: LibraryBrowser, ordered: [LibraryEntry], rows: [LibraryEntry])?
   private var folderCache: [String]?
+  private let catalogURL: URL
+  private var canSave = true
   private var saveTask: DispatchWorkItem?
   private let writer = DispatchQueue(label: "local.luma.catalog", qos: .utility)
   private var readyArt = [String: String]()
   @Published var message: String?
+  @Published var missingMovie: Movie?
+  @Published var missingIDs = Set<String>()
+  @Published var checkingLocations = false
+  @Published var managingFolders = false
   @Published var browser = LibraryBrowser() {
     didSet {
       if browser.sort != oldValue.sort {
@@ -181,6 +202,7 @@ final class Shelf: ObservableObject {
   var importing: Bool { pending > 0 }
   @Published var selection: Movie?
   @Published var undoNote: UndoNote?
+  @Published var showingShortcuts = false
   @Published var searching = false
   // Bumped to move the keyboard to the search field.
   @Published var searchRequest = 0
@@ -195,6 +217,20 @@ final class Shelf: ObservableObject {
     if byFile { fileCache = result } else { groupCache = result }
     return result
   }
+  func rows(for view: LibraryBrowser) -> [LibraryEntry] {
+    let ordered: [LibraryEntry]
+    if let cached = rowCache, cached.browser.byFile == view.byFile,
+      cached.browser.effectiveSort == view.effectiveSort, cached.browser.reverse == view.reverse
+    {
+      if cached.browser == view { return cached.rows }
+      ordered = cached.ordered
+    } else {
+      ordered = view.ordered(entries(byFile: view.byFile))
+    }
+    let rows = view.matching(ordered)
+    rowCache = (view, ordered, rows)
+    return rows
+  }
   var folders: [String] {
     if let folderCache { return folderCache }
     let result = Set(library.map(\.folder)).sorted {
@@ -203,35 +239,43 @@ final class Shelf: ObservableObject {
     folderCache = result
     return result
   }
-  func episodes(_ m: Movie) -> [Movie] {
+  func entry(for m: Movie) -> LibraryEntry? {
     let group = m.group
-    return entries().first { $0.id == group }?.items ?? []
+    return entries().first { $0.id == group }
   }
+  func episodes(_ m: Movie) -> [Movie] { entry(for: m)?.items ?? [] }
   func current(_ m: Movie) -> Movie { library.first { $0.id == m.id } ?? m }
-  init() {
+  init(catalogURL: URL = db) {
+    self.catalogURL = catalogURL
     let defaults = UserDefaults.standard
     browser.sort = LibrarySort(rawValue: defaults.string(forKey: "librarySort") ?? "") ?? .added
     browser.reverse = defaults.bool(forKey: "libraryReverse")
     thumbs.maxConcurrentOperationCount = 2
     thumbs.qualityOfService = .utility
     do {
-      try fm.createDirectory(at: cache, withIntermediateDirectories: true)
-      if fm.fileExists(atPath: db.path) {
-        var catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: db))
-        catalog.upgradeMetadata()
-        data = catalog
+      var catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: catalogURL))
+      catalog.upgradeMetadata()
+      for i in catalog.films.indices where catalog.films[i].libraryID == nil {
+        catalog.films[i].libraryID = UUID().uuidString
       }
+      data = catalog
+    } catch CocoaError.fileReadNoSuchFile {
+      // A new installation has no catalog yet.
     } catch {
-      if fm.fileExists(atPath: db.path) {
-        try? fm.copyItem(at: db, to: home.appendingPathComponent("Library-\(UUID()).backup"))
-      }
-      message = "无法读取片库。\(error.localizedDescription)"
+      canSave = false
+      message = "无法读取片库，已保留原文件。本次更改不会保存，请检查片库文件后重新启动。\n\(error.localizedDescription)"
+      return
     }
-    queueArt(library.filter { $0.art == nil })
+    do {
+      try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+    } catch {
+      message = "无法创建封面缓存。\(error.localizedDescription)"
+    }
+    checkLocations(initial: true)
   }
   // Changes within 0.4 s share one background write. Call on the main thread.
   func save() {
-    guard saveTask == nil else { return }
+    guard canSave, saveTask == nil else { return }
     let task = DispatchWorkItem { [weak self] in self?.write() }
     saveTask = task
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: task)
@@ -239,8 +283,13 @@ final class Shelf: ObservableObject {
   private func write() {
     saveTask = nil
     let snapshot = data
-    writer.async { [weak self] in
-      do { try JSONEncoder().encode(snapshot).write(to: db, options: .atomic) } catch {
+    writer.async { [weak self, catalogURL] in
+      var catalog = snapshot
+      if let links = catalog.folderLinks {
+        let folders = Set(catalog.films.map(\.folder))
+        catalog.folderLinks = links.filter { folders.contains($0.key) }
+      }
+      do { try JSONEncoder().encode(catalog).write(to: catalogURL, options: .atomic) } catch {
         let text = "无法保存片库。\(error.localizedDescription)"
         DispatchQueue.main.async { self?.message = text }
       }
@@ -256,10 +305,13 @@ final class Shelf: ObservableObject {
   }
   func edit(_ movie: Movie, _ change: (inout Movie) -> Void) {
     guard let i = library.firstIndex(where: { $0.id == movie.id }) else { return }
+    let folders = folderCache
     change(&data.films[i])
+    if library[i].path == movie.path { folderCache = folders }
     save()
   }
   func update(_ items: [Movie], _ change: (inout Movie) -> Void) {
+    if items.count == 1 { edit(items[0], change); return }
     let ids = Set(items.map(\.id))
     var films = library
     for i in films.indices where ids.contains(films[i].id) { change(&films[i]) }
@@ -291,35 +343,90 @@ final class Shelf: ObservableObject {
   func undoable(_ text: String, _ items: [Movie], _ change: () -> Void) {
     let ids = Set(items.map(\.id))
     let before = library.enumerated().filter { ids.contains($0.element.id) }
+    let unavailable = missingIDs.intersection(ids)
+    let links = data.folderLinks
     change()
-    undoNote = UndoNote(text: text) { [weak self] in
-      guard let self else { return }
+    var after = [String: Movie]()
+    for movie in library where ids.contains(movie.id) { after[movie.id] = movie }
+    let id = UUID()
+    let deadline = DispatchTime.now() + 6
+    undoNote = UndoNote(id: id, text: text) { [weak self] in
+      guard let self, self.undoNote?.id == id else { return }
+      self.undoNote = nil
+      guard DispatchTime.now() < deadline else { return }
       var films = self.library
+      var indices = [String: Int]()
+      for i in films.indices where ids.contains(films[i].id) { indices[films[i].id] = i }
+      // Restore only watch state, and leave later playback and metadata edits intact.
+      var restored = false
+      for (_, movie) in before {
+        guard let expected = after[movie.id], let i = indices[movie.id],
+          films[i].touched == expected.touched, films[i].progress == expected.progress,
+          films[i].markedWatched == expected.markedWatched
+        else { continue }
+        films[i].progress = movie.progress
+        films[i].markedWatched = movie.markedWatched
+        restored = true
+      }
       var returned = [Movie]()
-      for (offset, movie) in before {
-        if let i = films.firstIndex(where: { $0.id == movie.id }) {
-          films[i] = movie
-        } else {
-          // Its cover was deleted with it.
-          var movie = movie
-          movie.art = nil
-          films.insert(movie, at: min(offset, films.count))
-          returned.append(movie)
+      var paths = Set(films.map(\.path))
+      for (offset, movie) in before where after[movie.id] == nil && indices[movie.id] == nil
+        && paths.insert(movie.path).inserted {
+        // Its cover was deleted with it.
+        var movie = movie
+        movie.art = nil
+        films.insert(movie, at: min(offset, films.count))
+        returned.append(movie)
+      }
+      guard restored || !returned.isEmpty else { return }
+      self.data.films = films
+      for folder in Set(returned.map(\.folder)) where self.data.folderLinks?[folder] == nil {
+        if let link = links?[folder] {
+          if self.data.folderLinks == nil { self.data.folderLinks = [:] }
+          self.data.folderLinks?[folder] = link
         }
       }
-      self.data.films = films
+      self.missingIDs.formUnion(returned.map(\.id).filter { unavailable.contains($0) })
       self.save()
       self.queueArt(returned)
-      self.undoNote = nil
+    }
+    DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+      if self?.undoNote?.id == id { self?.undoNote = nil }
     }
   }
   func remove(_ m: Movie) {
-    data.films.removeAll { $0.id == m.id }
-    if let a = m.artURL, a.deletingLastPathComponent().standardizedFileURL.path == cache.path {
+    remove([m])
+  }
+  func remove(_ movies: [Movie]) {
+    let ids = Set(movies.map(\.id))
+    let removed = library.filter { ids.contains($0.id) && $0.demo == nil }
+    guard !removed.isEmpty else { return }
+    data.films.removeAll { ids.contains($0.id) && $0.demo == nil }
+    let remaining = Set(library.map(\.folder))
+    data.folderLinks = data.folderLinks?.filter { remaining.contains($0.key) }
+    missingIDs.subtract(ids)
+    for movie in removed {
+      readyArt[movie.id] = nil
+      guard let a = movie.artURL, a.deletingLastPathComponent().standardizedFileURL.path == cache.path
+      else { continue }
       try? fm.removeItem(at: a)
-      photos.removeAllObjects()
+      ArtStore.evict(a)
     }
+    if let selection, episodes(selection).isEmpty { self.selection = nil }
+    if let folder = browser.folder, !remaining.contains(folder) {
+      browser.folder = nil
+    }
+    if let imported = browser.imported, !library.contains(where: { imported.contains($0.id) }) {
+      browser.imported = nil
+    }
+    report = nil
     save()
+  }
+  func removeFromLibrary(_ movies: [Movie]) {
+    let items = movies.filter { $0.demo == nil }
+    guard let first = items.first else { return }
+    let label = items.count == 1 ? "「\(first.label)」" : "\(items.count) 个视频"
+    undoable("已移出\(label)，原文件已保留", items) { remove(items) }
   }
   func choose(_ folder: Bool, play: @escaping (Movie) -> Void) {
     let dialog = NSOpenPanel()
@@ -334,6 +441,7 @@ final class Shelf: ObservableObject {
     let files = urls.filter { $0.isFileURL }
     guard !files.isEmpty else { return }
     let names = data.showNames ?? [:]
+    let snapshot = data
     pending += 1
     DispatchQueue.global(qos: .userInitiated).async {
       var found = [Movie]()
@@ -362,6 +470,9 @@ final class Shelf: ObservableObject {
         }
       }
       let list = found.sorted(by: Movie.order)
+      // Resolve moved folders before deduplication, including a reimport immediately after a rename.
+      let scan = LocationScan(snapshot, checkFiles: false)
+      let links = FolderLink.capture(Set(list.map(\.folder)))
       let open = single
       DispatchQueue.main.async {
         self.pending -= 1
@@ -369,17 +480,40 @@ final class Shelf: ObservableObject {
           self.message = "未找到可播放的视频，请检查格式和访问权限。"
           return
         }
-        var seen = Set(self.library.map(\.id))
-        let fresh = list.filter { seen.insert($0.id).inserted }
-        self.data.films.insert(contentsOf: fresh, at: 0)
-        self.save()
-        self.queueArt(fresh)
+        self.apply(scan)
+        var known = [String: Movie]()
+        for movie in self.library { known[movie.path] = movie }
+        var fresh = [Movie]()
+        for var movie in list where known[movie.path] == nil {
+          movie.libraryID = UUID().uuidString
+          known[movie.path] = movie
+          fresh.append(movie)
+        }
+        let imported = list.compactMap { known[$0.path] }
+        // A re-created directory can contain an unrelated file at the same path.
+        let accessible = imported.filter { movie in
+          guard let result = scan.results[movie.id] else { return true }
+          return result.found == movie.path
+        }
+        self.missingIDs.subtract(accessible.map(\.id))
+        let additions = links.filter { self.data.folderLinks?[$0.key] == nil }
+        if !additions.isEmpty {
+          self.data.folderLinks = (self.data.folderLinks ?? [:]).merging(additions) { old, _ in old }
+          self.save()
+        }
+        if !fresh.isEmpty {
+          self.data.films.insert(contentsOf: fresh, at: 0)
+          self.save()
+          self.queueArt(fresh)
+        }
         self.selection = nil
         if open {
-          play(self.current(first))
+          if let movie = known[first.path] { play(movie) }
         } else {
+          self.searching = false
+          self.returnOffset = nil
           self.browser.show(.library)
-          self.report = ImportReport(files: list, fresh: fresh)
+          self.report = ImportReport(files: imported, fresh: fresh)
         }
       }
     }
@@ -388,7 +522,7 @@ final class Shelf: ObservableObject {
     for m in items {
       thumbs.addOperation { [weak self] in
         let key =
-          SHA256.hash(data: Data(m.path.utf8)).map { String(format: "%02x", $0) }.joined() + ".jpg"
+          SHA256.hash(data: Data(m.id.utf8)).map { String(format: "%02x", $0) }.joined() + ".jpg"
         let target = cache.appendingPathComponent(key)
         guard fm.fileExists(atPath: m.path) else { return }
         if !fm.fileExists(atPath: target.path) {
@@ -427,7 +561,9 @@ final class Shelf: ObservableObject {
       self.readyArt = [:]
       var films = self.library
       for i in films.indices { if let key = ready[films[i].id] { films[i].art = key } }
+      let folders = self.folderCache
       self.data.films = films
+      self.folderCache = folders
       self.save()
     }
   }

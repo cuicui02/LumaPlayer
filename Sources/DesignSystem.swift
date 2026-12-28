@@ -16,6 +16,14 @@ enum LumaTheme {
   static let inkSecondary = Color.white.opacity(0.66)
   static let inkMuted = Color.white.opacity(0.54)
   static let hairline = Color.white.opacity(0.09)
+  // Crimson means progress, the current choice, a favorite, or the brand.
+  // Anything that needs attention uses this instead.
+  static let warning = Color(red: 1.0, green: 0.66, blue: 0.25)
+
+  // The window buttons, tabs and search share one center line.
+  static let navHeight: CGFloat = 56
+  // Every page, row and bar in the library starts on the same edge.
+  static func margin(_ width: CGFloat) -> CGFloat { width < 870 ? 28 : 40 }
 
   static let specularStroke = LinearGradient(
     colors: [Color.white.opacity(0.22), Color.white.opacity(0.06), Color.white.opacity(0.03)],
@@ -46,7 +54,7 @@ enum LumaTheme {
     if file.contains("2160") || file.contains("4k") {
       tokens.append("4K")
     } else if file.contains("1080") {
-      tokens.append("1080P")
+      tokens.append("1080p")
     }
     if file.contains("hdr") {
       tokens.append("HDR")
@@ -77,87 +85,28 @@ enum LumaMotion {
 struct LumaBrandMark: View {
   var size: CGFloat = 24
   var showWordmark: Bool = true
+  private static let symbol = NSImage(named: "LumaMark").map(Image.init(nsImage:))
+    ?? Image(systemName: "play.fill")
 
   var body: some View {
     HStack(spacing: 9) {
-      ZStack {
-        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-          .fill(
-            LinearGradient(
-              colors: [
-                Color(red: 0.14, green: 0.15, blue: 0.19),
-                Color(red: 0.06, green: 0.06, blue: 0.08),
-              ],
-              startPoint: .topLeading,
-              endPoint: .bottomTrailing
-            )
-          )
-          .overlay {
-            RadialGradient(
-              colors: [LumaTheme.crimson.opacity(0.45), .clear],
-              center: UnitPoint(x: 0.32, y: 0.72),
-              startRadius: 1,
-              endRadius: size * 0.65
-            )
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-          }
-          .overlay {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-              .strokeBorder(LumaTheme.specularStroke, lineWidth: 1)
-          }
-
-        HStack(spacing: size * 0.08) {
-          Capsule()
-            .fill(
-              LinearGradient(
-                colors: [LumaTheme.crimsonBright, LumaTheme.crimson],
-                startPoint: .top,
-                endPoint: .bottom
-              )
-            )
-            .frame(width: max(2.4, size * 0.115), height: size * 0.44)
-          LumaPrismTriangle()
-            .fill(
-              LinearGradient(
-                colors: [Color.white, Color.white.opacity(0.84)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-              )
-            )
-            .frame(width: size * 0.32, height: size * 0.38)
-        }
-        .offset(x: size * 0.02)
-      }
-      .frame(width: size, height: size)
-      .shadow(color: LumaTheme.crimson.opacity(0.24), radius: 6, y: 2)
+      Self.symbol
+        .renderingMode(.original)
+        .resizable()
+        .interpolation(.high)
+        .scaledToFit()
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
 
       if showWordmark {
         Text("LUMA")
-          .font(.system(size: 15.5, weight: .bold, design: .default))
+          .font(.system(size: 15, weight: .bold, design: .default))
           .tracking(3.4)
           .foregroundStyle(LumaTheme.inkPrimary)
       }
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("LUMA")
-  }
-}
-
-struct LumaPrismTriangle: Shape {
-  func path(in rect: CGRect) -> Path {
-    let w = rect.width
-    let h = rect.height
-    let r = min(w, h) * 0.18
-    let p1 = CGPoint(x: rect.minX, y: rect.minY)
-    let p2 = CGPoint(x: rect.maxX, y: rect.midY)
-    let p3 = CGPoint(x: rect.minX, y: rect.maxY)
-    var path = Path()
-    path.move(to: CGPoint(x: p1.x, y: p1.y + r))
-    path.addArc(tangent1End: p1, tangent2End: p2, radius: r)
-    path.addArc(tangent1End: p2, tangent2End: p3, radius: r)
-    path.addArc(tangent1End: p3, tangent2End: p1, radius: r)
-    path.closeSubpath()
-    return path
   }
 }
 
@@ -269,20 +218,25 @@ struct TransportButtonStyle: ButtonStyle {
   var width: CGFloat = 32
   var height: CGFloat = 32
   var isActive: Bool = false
+  // The play button. It should be found without looking for it.
+  var prominent: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .frame(width: width, height: height)
       .background {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
+        RoundedRectangle(cornerRadius: prominent ? height / 2 : 8, style: .continuous)
           .fill(
             isActive
               ? LumaTheme.crimson.opacity(hover ? 0.24 : 0.16)
-              : Color.white.opacity(hover ? 0.13 : 0.0)
+              : Color.white.opacity((hover && isEnabled ? 0.13 : 0) + (prominent ? 0.12 : 0))
           )
       }
+      .contentShape(Rectangle())
+      .opacity(isEnabled ? 1 : 0.32)
       .scaleEffect(
         reduceMotion
           ? 1.0
@@ -304,7 +258,7 @@ struct CinemaBadge: View {
 
   var body: some View {
     Text(text)
-      .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+      .font(.system(size: 11, weight: .semibold).monospacedDigit())
       .tracking(0.4)
       .padding(.horizontal, 7)
       .padding(.vertical, 3)
@@ -351,7 +305,7 @@ struct CinemaSegmentedPill<Option: Hashable>: View {
           }
         } label: {
           Text(label(option))
-            .font(.system(size: compact ? 12.5 : 13, weight: isSelected ? .semibold : .medium))
+            .font(.system(size: compact ? 12 : 13, weight: isSelected ? .semibold : .medium))
             .foregroundStyle(isSelected ? LumaTheme.inkPrimary : LumaTheme.inkSecondary)
             .padding(.horizontal, compact ? 11 : 14)
             .frame(height: compact ? 27 : 30)
@@ -390,6 +344,18 @@ struct CinemaFilterPill: View {
   let title: String
   let icon: String
   var active: Bool = false
+  var warning: Bool = false
+  @State private var hover = false
+
+  private var ink: Color {
+    if warning { return LumaTheme.warning }
+    return hover || active ? LumaTheme.inkPrimary : LumaTheme.inkSecondary
+  }
+  private var fill: Color {
+    if warning { return LumaTheme.warning.opacity(hover ? 0.22 : 0.14) }
+    if active { return Color.white.opacity(hover ? 0.28 : 0.22) }
+    return Color.white.opacity(hover ? 0.12 : 0.065)
+  }
 
   var body: some View {
     HStack(spacing: 6) {
@@ -397,24 +363,26 @@ struct CinemaFilterPill: View {
         .font(.system(size: 12, weight: .medium))
       if !title.isEmpty {
         Text(title)
-          .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+          .font(.system(size: 13, weight: active ? .semibold : .medium))
           .lineLimit(1)
       }
     }
-    .foregroundStyle(active ? LumaTheme.crimsonBright : LumaTheme.inkSecondary)
+    .foregroundStyle(ink)
     .padding(.horizontal, title.isEmpty ? 10 : 12)
     .frame(height: 30)
     .background {
       Capsule()
-        .fill(active ? LumaTheme.crimson.opacity(0.16) : Color.white.opacity(0.06))
+        .fill(fill)
         .overlay {
           Capsule()
             .strokeBorder(
-              active ? LumaTheme.crimsonBright.opacity(0.36) : Color.white.opacity(0.09),
+              warning ? LumaTheme.warning.opacity(0.36) : Color.white.opacity(active ? 0.42 : 0.09),
               lineWidth: 0.75
             )
         }
     }
+    .animation(.easeOut(duration: 0.14), value: hover)
+    .onHover { hover = $0 }
   }
 }
 
@@ -428,6 +396,8 @@ struct CinemaMenuSurface: ViewModifier {
     content
       .menuStyle(.borderlessButton)
       .menuIndicator(.hidden)
+      // An AppKit button, which would draw a focus ring of its own.
+      .focusable(false)
       .fixedSize()
       .padding(.horizontal, circular ? 0 : 11)
       .frame(width: circular ? size : nil, height: circular ? size : 30)
@@ -444,23 +414,16 @@ struct CinemaMenuSurface: ViewModifier {
         } else {
           Capsule()
             .fill(
-              active
-                ? LumaTheme.crimson.opacity(hover ? 0.24 : 0.16)
-                : Color.white.opacity(hover ? 0.12 : 0.065)
+              Color.white.opacity(active ? (hover ? 0.28 : 0.22) : (hover ? 0.12 : 0.065))
             )
             .overlay {
-              Capsule()
-                .strokeBorder(
-                  active
-                    ? LumaTheme.crimsonBright.opacity(0.38)
-                    : Color.white.opacity(hover ? 0.18 : 0.09),
-                  lineWidth: 0.75
-                )
+              Capsule().strokeBorder(
+                Color.white.opacity(active ? 0.42 : (hover ? 0.18 : 0.09)), lineWidth: 0.75)
             }
         }
       }
       .foregroundStyle(
-        active ? LumaTheme.crimsonBright : (hover ? LumaTheme.inkPrimary : LumaTheme.inkSecondary)
+        active || hover ? LumaTheme.inkPrimary : LumaTheme.inkSecondary
       )
       .animation(.easeOut(duration: 0.14), value: hover)
       .onHover { hover = $0 }
@@ -626,7 +589,7 @@ struct CinemaDropVeil: View {
           .font(.system(size: 20, weight: .bold))
           .foregroundStyle(LumaTheme.inkPrimary)
         Text("支持单个视频直接播放，或拖入文件夹自动归类电影与剧集")
-          .font(.system(size: 13.5))
+          .font(.system(size: 13))
           .foregroundStyle(LumaTheme.inkSecondary)
       }
       .padding(.horizontal, 36)

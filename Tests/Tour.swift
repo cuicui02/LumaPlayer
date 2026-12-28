@@ -39,6 +39,17 @@ func runTour(_ app: AppDelegate, _ out: String) {
     size(1140, 738)
     await pause(1.2)
     shot("01-welcome")
+    // A real click on the middle tab, through the window.
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      if let e = NSEvent.mouseEvent(
+        with: type, location: NSPoint(x: 570, y: app.win.frame.height - LumaTheme.navHeight / 2),
+        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: app.win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+      { app.win.sendEvent(e) }
+    }
+    await pause(0.3)
+    print(shelf.browser.tab == .library ? "PASS" : "FAIL", "tab click")
+    fflush(stdout)
     shelf.browser.show(.library)
     await pause(0.8)
     shot("02-library-empty")
@@ -74,6 +85,7 @@ func runTour(_ app: AppDelegate, _ out: String) {
     add("绯色回声.720p.mp4", 2) { $0.favorite = true; $0.duration = 5800 }
     add("海岸线.2160p.mkv", 1) { $0.duration = 6100 }
     shelf.data.films = films
+    shelf.missingIDs = []
     shelf.browser.show(.home)
     await pause(1.5)
     shot("03-home")
@@ -86,6 +98,15 @@ func runTour(_ app: AppDelegate, _ out: String) {
     size(1140, 738)
     await pause(0.8)
     shot("06-library")
+    shelf.missingIDs = [films[1].id, films[3].id]
+    await pause(0.5)
+    shot("06h-missing")
+    shelf.managingFolders = true
+    await pause(1.1)
+    if let sheet = app.win.attachedSheet { capture(sheet, out, "06i-folders") }
+    shelf.managingFolders = false
+    await pause(0.6)
+    shelf.missingIDs = []
     shelf.search()
     await pause(0.7)
     shot("06b-search")
@@ -96,6 +117,14 @@ func runTour(_ app: AppDelegate, _ out: String) {
     await pause(0.8)
     shot("06d-search-small")
     size(1140, 738)
+    shelf.browser.query = "长夜灯塔 S2E3"
+    await pause(0.5)
+    shot("06f-episode-search")
+    shelf.selection = films[0]
+    await pause(0.9)
+    if let sheet = app.win.attachedSheet { capture(sheet, out, "06g-episode-target") }
+    shelf.selection = nil
+    await pause(0.5)
     shelf.endSearch()
     let gone = shelf.library.last!
     shelf.undoable("已移出「\(gone.label)」", [gone]) { shelf.data.films.removeLast() }
@@ -144,7 +173,7 @@ func runTour(_ app: AppDelegate, _ out: String) {
       await pause(0.6)
     }
     p.panel = true
-    for page in 0..<4 {
+    for page in 0..<5 {
       p.page = page
       p.controls = true
       p.hideAt = .distantFuture
@@ -152,6 +181,11 @@ func runTour(_ app: AppDelegate, _ out: String) {
       shot("14-panel-\(page)")
     }
     p.panel = false
+    shelf.showingShortcuts = true
+    await pause(1)
+    if let sheet = app.win.attachedSheet { capture(sheet, out, "18-shortcuts") }
+    shelf.showingShortcuts = false
+    await pause(0.6)
     size(690, 430)
     p.hideAt = .distantFuture
     p.controls = true
@@ -174,8 +208,150 @@ func runTour(_ app: AppDelegate, _ out: String) {
     await pause(1.2)
     shot("17-library-return")
 
+    p.start(shelf.library[shelf.library.count - 2])
+    await pause(1.5)
+    // A floating window can't enter full screen.
+    app.win.level = .normal
+    app.win.collectionBehavior.insert(.fullScreenPrimary)
+    app.win.makeKeyAndOrderFront(nil)
+    app.win.toggleFullScreen(nil)
+    await pause(2.5)
+    print(app.win.styleMask.contains(.fullScreen) ? "PASS" : "FAIL", "entered full screen")
+    p.controls = true
+    p.hideAt = .distantFuture
+    await pause(0.6)
+    shot("19-fullscreen")
+    app.win.toggleFullScreen(nil)
+    await pause(2.5)
+    p.back()
+    await pause(1)
+    shot("20-after-fullscreen")
+    print(app.win.styleMask.contains(.fullScreen) ? "FAIL" : "PASS", "left full screen")
+    fflush(stdout)
+
     for file in art { try? fm.removeItem(at: file) }
     shelf.browser.show(.home)
+    shelf.data = Catalog()
+    shelf.flush()
+    NSApp.terminate(nil)
+  }
+}
+
+// Checks that the blue focus ring never shows: Luma --focus DIR
+// Needs keyboard navigation turned on in System Settings, and takes focus for a few seconds.
+// Start it with open, which activates it: open -n -W TestCinema.app --args --focus DIR
+func runFocusTour(_ app: AppDelegate, _ out: String) {
+  precondition(Bundle.main.bundleIdentifier == "local.luma.cinematest")
+  let shelf = app.shelf
+  Task { @MainActor in
+    func pause(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+    @MainActor func activate() async {
+      for _ in 0..<6 where !NSApp.isActive {
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        await pause(0.5)
+      }
+      await pause(0.5)
+    }
+    // Posted, so it takes the same path as a real key press.
+    @MainActor func tab(_ window: NSWindow) async {
+      for type in [NSEvent.EventType.keyDown, .keyUp] {
+        if let event = NSEvent.keyEvent(
+          with: type, location: .zero, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+          context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false,
+          keyCode: 48)
+        {
+          NSApp.postEvent(event, atStart: false)
+        }
+      }
+      await pause(0.5)
+    }
+    // Nothing else on these screens is blue.
+    @MainActor func blue(_ window: NSWindow, _ name: String) -> Int {
+      capture(window, out, name)
+      let file = URL(fileURLWithPath: out).appendingPathComponent(name + ".png")
+      guard let data = try? Data(contentsOf: file), let image = NSBitmapImageRep(data: data) else {
+        return -1
+      }
+      var count = 0
+      for y in 0..<image.pixelsHigh {
+        for x in 0..<image.pixelsWide {
+          guard let c = image.colorAt(x: x, y: y) else { continue }
+          if c.blueComponent - c.redComponent > 0.2 { count += 1 }
+        }
+      }
+      return count
+    }
+    @MainActor func check(_ window: NSWindow, _ name: String) async {
+      for step in 0...10 {
+        // An inactive window can hide the ring, so say which it was.
+        let active = NSApp.isActive && window.isKeyWindow
+        // Menus are AppKit buttons, which draw a ring of their own.
+        let view = window.firstResponder as? NSView
+        let menu = view is NSPopUpButton
+        let off = !menu || view?.focusRingType == NSFocusRingType.none
+        let count = blue(window, "\(name)-\(step)")
+        print(
+          count >= 0 && count < 20 && off ? "PASS" : "FAIL", name, "no ring after", step, "tabs,",
+          active ? "active," : "inactive,", menu ? "menu," : "control,", count, "blue pixels")
+        fflush(stdout)
+        await tab(window)
+      }
+    }
+    // Menus are left out of Tab navigation. They must still open with the mouse.
+    @MainActor func clickMenus(_ window: NSWindow, _ name: String) async {
+      func find(_ view: NSView) -> [NSPopUpButton] {
+        ((view as? NSPopUpButton).map { [$0] } ?? []) + view.subviews.flatMap(find)
+      }
+      func middle(_ view: NSView) -> NSPoint {
+        view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+      }
+      // Cards keep a menu that takes clicks only while the pointer is over them.
+      let root = window.contentView?.superview
+      guard let button = root.map(find)?.first(where: { root?.hitTest(middle($0)) === $0 }) else {
+        return print("FAIL", name, "has a menu under the pointer")
+      }
+      var opened = 0
+      let token = NotificationCenter.default.addObserver(
+        forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil
+      ) { note in
+        opened += 1
+        let menu = note.object as? NSMenu
+        RunLoop.main.perform(inModes: [.eventTracking]) { menu?.cancelTrackingWithoutAnimation() }
+      }
+      let spot = middle(button)
+      // Straight to the view under the pointer: an inactive window ignores its first click.
+      let now = ProcessInfo.processInfo.systemUptime
+      if let down = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: spot, modifierFlags: [], timestamp: now,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+      {
+        button.mouseDown(with: down)
+      }
+      await pause(0.5)
+      NotificationCenter.default.removeObserver(token)
+      print(opened > 0 ? "PASS" : "FAIL", name, "menu opens with a click")
+      fflush(stdout)
+    }
+    shelf.data = Catalog()
+    shelf.data.films = (1...4).map { Movie(URL(fileURLWithPath: "/tmp/luma-tour/长夜灯塔.S01E0\($0).mkv")) }
+    shelf.browser.show(.home)
+    app.win.setContentSize(NSSize(width: 1140, height: 738))
+    app.win.makeKeyAndOrderFront(nil)
+    await activate()
+    await pause(1)
+    await check(app.win, "home")
+    await clickMenus(app.win, "home")
+    shelf.browser.show(.library)
+    await pause(1)
+    await clickMenus(app.win, "library")
+    shelf.browser.show(.home)
+    shelf.selection = shelf.library[0]
+    await pause(1.2)
+    await activate()
+    if let sheet = app.win.attachedSheet { await check(sheet, "series") }
+    shelf.selection = nil
+    await pause(0.6)
     shelf.data = Catalog()
     shelf.flush()
     NSApp.terminate(nil)

@@ -1,13 +1,18 @@
 import SwiftUI
 
-enum ArtStore {
+// Serialize thumbnail decoding off the main actor. Fast scrolling can enqueue many
+// requests at once, most of which are already cancelled by the time they run.
+actor ArtStore {
+  static let shared = ArtStore()
   private static func key(_ url: URL, _ size: Int) -> NSString { "\(size) \(url.path)" as NSString }
 
   static func cached(_ url: URL, _ size: Int) -> NSImage? { photos.object(forKey: key(url, size)) }
+  static func evict(_ url: URL) {
+    for size in [320, 720, 1200] { photos.removeObject(forKey: key(url, size)) }
+  }
 
-  // Not bound to an actor, so decoding happens off the main thread.
-  static func load(_ url: URL, _ size: Int) async -> NSImage? {
-    if let hit = cached(url, size) { return hit }
+  func load(_ url: URL, _ size: Int) -> NSImage? {
+    if let hit = Self.cached(url, size) { return hit }
     guard !Task.isCancelled,
       let source = CGImageSourceCreateWithURL(url as CFURL, nil),
       let image = CGImageSourceCreateThumbnailAtIndex(
@@ -20,7 +25,7 @@ enum ArtStore {
         ] as CFDictionary)
     else { return nil }
     let result = NSImage(cgImage: image, size: .zero)
-    photos.setObject(result, forKey: key(url, size), cost: image.bytesPerRow * image.height)
+    photos.setObject(result, forKey: Self.key(url, size), cost: image.bytesPerRow * image.height)
     return result
   }
 }
@@ -129,15 +134,39 @@ struct Art: View {
     }
     .task(id: m.artURL) {
       guard let url = m.artURL else { return }
-      let image = await ArtStore.load(url, size)
+      let image = await ArtStore.shared.load(url, size)
       if !Task.isCancelled { loaded = (url.path, image) }
     }
   }
 }
 
-struct Tile: View {
-  @ObservedObject var shelf: Shelf
+struct ProgressTrack: View {
+  let ratio: Double
+
+  var body: some View {
+    GeometryReader { g in
+      ZStack(alignment: .leading) {
+        Capsule().fill(Color.white.opacity(0.28))
+        Capsule()
+          .fill(LumaTheme.crimsonBright)
+          .frame(width: max(g.size.height, g.size.width * min(1, max(0, ratio))))
+      }
+    }
+    .accessibilityHidden(true)
+  }
+}
+
+struct Tile: View, Equatable {
+  let shelf: Shelf
   let entry: LibraryEntry
+  var match: Movie?
+  var missingCount = 0
+  // The action always opens the displayed entry on this shelf.
+  static func == (lhs: Tile, rhs: Tile) -> Bool {
+    lhs.shelf === rhs.shelf && lhs.match == rhs.match && lhs.missingCount == rhs.missingCount
+      && lhs.entry.grouped == rhs.entry.grouped
+      && (lhs.entry === rhs.entry || lhs.entry.items == rhs.entry.items)
+  }
   var m: Movie { entry.first }
   var progress: Double {
     // Finished items carry a label. A full bar would outshine those still in progress.
@@ -153,12 +182,13 @@ struct Tile: View {
   private var cornerLabel: String? {
     if entry.state == .done { return "已看完" }
     if entry.grouped { return entry.subtitle }
-    if m.ongoing { return "剩余 " + stamp(m.duration - m.progress) }
-    if m.duration > 0 { return stamp(m.duration) }
+    if m.ongoing { return "剩余 " + span(m.duration - m.progress) }
+    if m.duration > 0 { return span(m.duration) }
     return nil
   }
 
   private var subtitleText: String {
+    if let match { return "匹配 " + match.number }
     if entry.grouped {
       if entry.state == .done { return entry.subtitle }
       let verb = entry.next.ongoing ? "续播" : "播放"
@@ -173,13 +203,13 @@ struct Tile: View {
       Button(action: open) {
         VStack(alignment: .leading, spacing: 9) {
           ZStack {
-            Art(m: m)
+            Art(m: match ?? m)
 
+            // Only as much shade as the label needs, so the cover keeps its own colors.
             LinearGradient(
-              colors: [
-                .clear,
-                Color.black.opacity(hover ? 0.16 : 0.08),
-                Color.black.opacity(0.68),
+              stops: [
+                .init(color: .clear, location: 0.52),
+                .init(color: .black.opacity(0.56), location: 1),
               ],
               startPoint: .top,
               endPoint: .bottom
@@ -210,57 +240,42 @@ struct Tile: View {
             .animation(
               LumaMotion.adaptive(LumaMotion.card, reduceMotion: reduceMotion), value: hover)
 
-            // Bottom-right duration / season / watched badge
-            VStack {
-              Spacer()
-              HStack {
-                Spacer()
-                if let label = cornerLabel {
-                  HStack(spacing: 4) {
-                    if entry.state == .done {
-                      Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                    }
-                    Text(label)
-                      .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                      .foregroundStyle(.white.opacity(0.94))
+            VStack(alignment: .trailing, spacing: 8) {
+              Spacer(minLength: 0)
+              if let label = cornerLabel {
+                HStack(spacing: 4) {
+                  if entry.state == .done {
+                    Image(systemName: "checkmark")
+                      .font(.system(size: 9, weight: .bold))
                   }
-                  .padding(.horizontal, 8)
-                  .padding(.vertical, 3.5)
-                  .background(.black.opacity(0.72), in: Capsule())
-                  .overlay {
-                    Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                  }
-                  .padding(.trailing, 10)
-                  .padding(.bottom, progress > 0 ? 11 : 9)
+                  Text(label)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
                 }
+                .foregroundStyle(.white.opacity(0.94))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.black.opacity(0.62), in: Capsule())
               }
+              // Inset, so the rounded corners don't cut off either end.
+              if progress > 0 { ProgressTrack(ratio: progress).frame(height: 3.5) }
             }
-
-            // Netflix-inspired cinema progress track
-            if progress > 0 {
-              VStack {
-                Spacer()
-                GeometryReader { g in
-                  ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.22))
-                    Rectangle()
-                      .fill(
-                        LinearGradient(
-                          colors: [LumaTheme.crimson, LumaTheme.crimsonBright],
-                          startPoint: .leading,
-                          endPoint: .trailing
-                        )
-                      )
-                      .frame(width: g.size.width * min(1, max(0, progress)))
-                  }
-                }
-                .frame(height: 3.5)
-              }
-            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(10)
           }
           .aspectRatio(16 / 9, contentMode: .fit)
           .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .overlay(alignment: .topLeading) {
+            if missingCount > 0 {
+              Label(entry.grouped ? "\(missingCount) 集待定位" : "待定位", systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(LumaTheme.warning)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.82), in: Capsule())
+                .padding(9)
+            }
+          }
           .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
               .strokeBorder(
@@ -279,38 +294,44 @@ struct Tile: View {
           VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
               Text(m.title)
-                .font(.system(size: 14.5, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(hover ? Color.white : LumaTheme.inkPrimary)
                 .lineLimit(1)
               if entry.items.contains(where: \.favorite) {
                 Image(systemName: "heart.fill")
                   .foregroundStyle(LumaTheme.crimsonBright)
-                  .font(.system(size: 10.5))
+                  .font(.system(size: 11))
               }
             }
             Text(subtitleText)
               .font(.system(size: 12, weight: .regular))
               .foregroundStyle(LumaTheme.inkSecondary)
               .lineLimit(1)
-              .padding(.trailing, 28)
           }
           .padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
       }
       .buttonStyle(PressableSurface())
-      .overlay(alignment: .bottomTrailing) {
+      // Shown for the card under the pointer. The context menu always has the same commands.
+      .overlay(alignment: .topTrailing) {
         if m.demo == nil {
-          EntryMenu(shelf: shelf, entry: entry)
-            .opacity(hover ? 1.0 : 0.55)
-            .animation(.easeOut(duration: 0.14), value: hover)
+          HStack(spacing: 0) {
+            RemoveButton(shelf: shelf, entry: entry)
+            EntryMenu(shelf: shelf, entry: entry)
+          }
+          .padding(3)
+          .background(.black.opacity(0.66), in: Capsule())
+          .padding(8)
+          .opacity(hover ? 1 : 0)
+          .animation(.easeOut(duration: 0.14), value: hover)
         }
       }
     }
     .zIndex(hover ? 20 : 0)
     .onHover { hover = $0 }
     .modifier(EntryActions(shelf: shelf, entry: entry))
-    .help(entry.grouped ? m.title : m.url.lastPathComponent)
+    .help(match?.label ?? (entry.grouped ? m.title : m.fileName))
   }
 }
 
@@ -331,7 +352,8 @@ struct UndoBar: ViewModifier {
             Button("撤销", action: note.revert)
               .buttonStyle(.plain)
               .font(.system(size: 13, weight: .semibold))
-              .foregroundStyle(LumaTheme.crimsonBright)
+              .foregroundStyle(.white)
+              .underline()
               .padding(.vertical, 8)
               .contentShape(Rectangle())
           }
@@ -346,15 +368,123 @@ struct UndoBar: ViewModifier {
           .transition(
             reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
           )
-          .task(id: note.id) {
-            try? await Task.sleep(for: .seconds(6))
-            if !Task.isCancelled, shelf.undoNote?.id == note.id { shelf.undoNote = nil }
-          }
         }
       }
       .animation(
         LumaMotion.adaptive(LumaMotion.panel, reduceMotion: reduceMotion), value: shelf.undoNote?.id
       )
+  }
+}
+
+// One shelf on the home page. The arrows are for a mouse without horizontal scrolling.
+private struct ShelfRow<Content: View>: View {
+  let name: String
+  let count: Int
+  let step: CGFloat
+  let artHeight: CGFloat
+  let margin: CGFloat
+  let all: (() -> Void)?
+  @ViewBuilder let content: () -> Content
+
+  private struct Edges: Equatable { var before = false, after = false }
+  private final class Metrics { var x: CGFloat = 0, room: CGFloat = 0, width: CGFloat = 0 }
+
+  @State private var position = ScrollPosition(edge: .leading)
+  @State private var metrics = Metrics()
+  @State private var edges = Edges()
+  @State private var hover = false
+  @State private var headerHover = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private func page(_ direction: CGFloat) {
+    // Whole cards only, so a row never stops with one cut in half.
+    let cards = max(1, ((metrics.width - margin * 2) / step).rounded(.down))
+    let x = min(metrics.room, max(0, metrics.x + direction * cards * step))
+    withAnimation(LumaMotion.adaptive(LumaMotion.panel, reduceMotion: reduceMotion)) {
+      position.scrollTo(x: x)
+    }
+  }
+
+  private func arrow(_ symbol: String, _ label: String, _ direction: CGFloat) -> some View {
+    Button {
+      page(direction)
+    } label: {
+      Image(systemName: symbol)
+        .font(.system(size: 14, weight: .bold))
+        .foregroundStyle(LumaTheme.inkPrimary)
+        .frame(width: 38, height: 38)
+        .background(LumaTheme.surfaceRaised.opacity(0.96), in: Circle())
+        .overlay { Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75) }
+        .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+        .contentShape(Circle())
+    }
+    .buttonStyle(PressableSurface())
+    .help(label)
+    .accessibilityLabel(label)
+    .padding(.horizontal, max(4, margin - 19))
+    .padding(.top, 10 + artHeight / 2 - 19)
+    .transition(.opacity)
+  }
+
+  private var title: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      Text(name)
+        .font(.system(size: 20, weight: .bold))
+        .foregroundStyle(LumaTheme.inkPrimary)
+      Text("\(count)")
+        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+        .foregroundStyle(LumaTheme.inkMuted)
+      if all != nil {
+        Image(systemName: "chevron.right")
+          .font(.system(size: 12, weight: .bold))
+          .foregroundStyle(headerHover ? LumaTheme.inkPrimary : LumaTheme.inkMuted)
+          .offset(x: headerHover && !reduceMotion ? 3 : 0)
+      }
+    }
+    .contentShape(Rectangle())
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Group {
+        if let all {
+          Button(action: all) { title }
+            .buttonStyle(.plain)
+            .onHover { headerHover = $0 }
+            .animation(.easeOut(duration: 0.14), value: headerHover)
+            .help("在片库中查看")
+        } else {
+          title
+        }
+      }
+      .padding(.horizontal, margin)
+
+      ScrollView(.horizontal, showsIndicators: false) {
+        LazyHStack(alignment: .top, spacing: 18, content: content)
+          .padding(.top, 10)
+          .padding(.bottom, 18)
+          .padding(.horizontal, margin)
+      }
+      .fixedSize(horizontal: false, vertical: true)
+      .scrollPosition($position)
+      .onScrollGeometryChange(for: [CGFloat].self) {
+        [$0.contentOffset.x, $0.contentSize.width - $0.containerSize.width, $0.containerSize.width]
+      } action: { _, now in
+        (metrics.x, metrics.room, metrics.width) = (now[0], now[1], now[2])
+        let next = Edges(before: now[0] > 4, after: now[0] < now[1] - 4)
+        if next != edges { edges = next }
+      }
+      .overlay(alignment: .topLeading) {
+        if hover && edges.before { arrow("chevron.left", "向前翻页", -1) }
+      }
+      .overlay(alignment: .topTrailing) {
+        if hover && edges.after { arrow("chevron.right", "向后翻页", 1) }
+      }
+      .animation(.easeOut(duration: 0.16), value: hover)
+      .animation(.easeOut(duration: 0.16), value: edges)
+      .onHover { hover = $0 }
+    }
+    .padding(.bottom, 14)
   }
 }
 
@@ -416,7 +546,7 @@ struct Gallery: View {
   }
 
   func openEntry(_ entry: LibraryEntry) {
-    if entry.grouped { open(entry.first) } else { play(entry.first) }
+    if entry.grouped { open(entry.next) } else { play(entry.first) }
   }
 
   func open(_ m: Movie) { if m.series { shelf.selection = m } else { play(m) } }
@@ -448,7 +578,7 @@ struct Gallery: View {
       if searchOpen {
         TextField("片名、季集或文件名", text: $shelf.browser.query)
           .textFieldStyle(.plain)
-          .font(.system(size: 13.5))
+          .font(.system(size: 13))
           .foregroundStyle(LumaTheme.inkPrimary)
           .focused($focus)
           .onAppear { if shelf.searching { focus = true } }
@@ -456,7 +586,7 @@ struct Gallery: View {
 
         Button(action: closeSearch) {
           Image(systemName: "xmark.circle.fill")
-            .font(.system(size: 13.5))
+            .font(.system(size: 13))
             .foregroundStyle(LumaTheme.inkSecondary)
             .frame(width: 32, height: 34)
             .contentShape(Rectangle())
@@ -503,7 +633,7 @@ struct Gallery: View {
             }
           } label: {
             Text(i.rawValue)
-              .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+              .font(.system(size: 13, weight: active ? .semibold : .medium))
               .foregroundStyle(active ? LumaTheme.inkPrimary : LumaTheme.inkSecondary)
               .padding(.vertical, 7)
               .padding(.horizontal, 16)
@@ -534,7 +664,7 @@ struct Gallery: View {
 
       HStack(spacing: 10) {
         LumaBrandMark(size: 24, showWordmark: true)
-          .padding(.leading, 72)
+          .padding(.leading, 96)
 
         Spacer(minLength: 12)
 
@@ -558,17 +688,25 @@ struct Gallery: View {
           } label: {
             Label("添加文件夹…", systemImage: "folder.badge.plus")
           }
+          if !shelf.library.isEmpty {
+            Divider()
+            Button {
+              shelf.showFolders()
+            } label: {
+              Label("管理文件夹…", systemImage: "folder.badge.gearshape")
+            }
+          }
         } label: {
           Image(systemName: "plus")
-            .font(.system(size: 14.5, weight: .semibold))
+            .font(.system(size: 14, weight: .semibold))
             .foregroundStyle(LumaTheme.inkPrimary)
         }
         .modifier(CinemaMenuSurface(circular: true, size: 34))
-        .help("添加视频")
+        .help("添加视频或管理文件夹")
       }
+      .padding(.trailing, LumaTheme.margin(width))
     }
-    .padding(.horizontal, 24)
-    .frame(height: 64)
+    .frame(height: LumaTheme.navHeight)
     .background {
       if glassNavActive {
         Rectangle()
@@ -594,7 +732,7 @@ struct Gallery: View {
     .animation(.easeOut(duration: 0.22), value: glassNavActive)
   }
 
-  func hero(_ m: Movie, _ count: Int, _ height: CGFloat) -> some View {
+  func hero(_ m: Movie, _ count: Int, _ height: CGFloat, _ margin: CGFloat) -> some View {
     let activeIdx = count > 0 ? scene % count : 0
     let tokens = LumaTheme.badgeTokens(for: m)
 
@@ -660,41 +798,18 @@ struct Gallery: View {
               }
               if !m.number.isEmpty {
                 Text(m.number)
-                  .font(.system(size: 13.5, weight: .medium))
+                  .font(.system(size: 13, weight: .medium))
                   .foregroundStyle(LumaTheme.inkPrimary.opacity(0.84))
-              }
-              if m.ongoing {
-                Text("·")
-                  .foregroundStyle(LumaTheme.inkMuted)
-                Text("剩余 " + stamp(m.duration - m.progress))
-                  .font(.system(size: 13, weight: .medium).monospacedDigit())
-                  .foregroundStyle(LumaTheme.inkSecondary)
               }
             }
 
             if m.ongoing && m.ratio > 0 {
-              HStack(spacing: 10) {
-                GeometryReader { bar in
-                  ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.20))
-                    Capsule()
-                      .fill(
-                        LinearGradient(
-                          colors: [LumaTheme.crimson, LumaTheme.crimsonBright],
-                          startPoint: .leading,
-                          endPoint: .trailing
-                        )
-                      )
-                      .frame(width: bar.size.width * m.ratio)
-                  }
-                }
-                .frame(width: 180, height: 3.5)
-
-                Text("\(Int(m.ratio * 100))%")
-                  .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+              HStack(spacing: 12) {
+                ProgressTrack(ratio: m.ratio).frame(width: 180, height: 4)
+                Text("剩余 " + span(m.duration - m.progress))
+                  .font(.system(size: 13, weight: .medium).monospacedDigit())
                   .foregroundStyle(LumaTheme.inkSecondary)
               }
-              .padding(.top, -2)
             }
           }
 
@@ -781,7 +896,7 @@ struct Gallery: View {
             LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion), value: activeIdx)
         }
       }
-      .padding(.horizontal, 40)
+      .padding(.horizontal, margin)
       .padding(.bottom, 34)
     }
     .frame(height: height)
@@ -806,38 +921,30 @@ struct Gallery: View {
     .accessibilityLabel(label)
   }
 
-  func row(_ name: String, _ items: [LibraryEntry], _ w: CGFloat) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
-      HStack(alignment: .firstTextBaseline, spacing: 10) {
-        Text(name)
-          .font(.system(size: 19.5, weight: .bold))
-          .tracking(-0.3)
-          .foregroundStyle(LumaTheme.inkPrimary)
-        Text("\(items.count)")
-          .font(.system(size: 12, weight: .semibold).monospacedDigit())
-          .foregroundStyle(LumaTheme.inkMuted)
-        Spacer()
+  private func row(
+    _ name: String, _ items: [LibraryEntry], _ w: CGFloat, _ margin: CGFloat,
+    all: (() -> Void)? = nil
+  ) -> some View {
+    ShelfRow(name: name, count: items.count, step: w + 18, artHeight: w * 9 / 16, margin: margin,
+             all: all) {
+      ForEach(items) { m in
+        Tile(shelf: shelf, entry: m, missingCount: shelf.missingCount(in: m)) { openEntry(m) }
+          .equatable()
+          .frame(width: w)
       }
-      .padding(.horizontal, 40)
-
-      ScrollView(.horizontal, showsIndicators: false) {
-        LazyHStack(spacing: 18) {
-          ForEach(items) { m in
-            Tile(shelf: shelf, entry: m) { openEntry(m) }
-              .frame(width: w)
-          }
-        }
-        .padding(.top, 10)
-        .padding(.bottom, 18)
-        .padding(.horizontal, 40)
-      }
-      .fixedSize(horizontal: false, vertical: true)
     }
-    .padding(.bottom, 14)
+  }
+
+  private func showLibrary(_ change: (inout LibraryBrowser) -> Void) {
+    withAnimation(LumaMotion.adaptive(LumaMotion.pill, reduceMotion: reduceMotion)) {
+      shelf.browser.show(.library)
+      change(&shelf.browser)
+    }
   }
 
   var body: some View {
     GeometryReader { g in
+      let margin = LumaTheme.margin(g.size.width)
       ZStack(alignment: .top) {
         ScrollView {
           VStack(spacing: 0) {
@@ -845,30 +952,39 @@ struct Gallery: View {
               let h = highlights
               if !h.isEmpty {
                 let heroHeight = max(320, min(g.size.height * 0.55, g.size.width * 0.44))
-                hero(h[scene % h.count], h.count, heroHeight)
+                hero(h[scene % h.count], h.count, heroHeight, margin)
                   // Decode the other slides early so each crossfade has its picture.
                   .task(id: h.map(\.artURL)) {
-                    for url in h.compactMap(\.artURL) { _ = await ArtStore.load(url, 1200) }
+                    for url in h.compactMap(\.artURL) { _ = await ArtStore.shared.load(url, 1200) }
                   }
               }
               VStack(spacing: 0) {
                 if demos {
-                  row("体验短片", LibraryEntry.collect(Movie.demos), max(210, (g.size.width - 116) / 3))
+                  row("体验短片", LibraryEntry.collect(Movie.demos),
+                      max(210, (g.size.width - margin * 2 - 36) / 3), margin)
                 } else {
-                  let w = max(226, (g.size.width - 134) / 4)
+                  let w = max(226, (g.size.width - margin * 2 - 54) / 4)
                   let recent = LibraryEntry.collect(shelf.recent, byFile: true)
-                  if recent.count > 1 { row("继续观看", recent, w) }
+                  if recent.count > 1 {
+                    row("继续观看", recent, w, margin) {
+                      showLibrary {
+                        $0.byFile = true
+                        $0.status = .watching
+                      }
+                    }
+                  }
                   let entries = shelf.entries()
-                  row("最近添加", Array(entries.prefix(16)), w)
+                  row("最近添加", Array(entries.prefix(16)), w, margin) { showLibrary { _ in } }
                 }
               }
               .padding(.top, 8)
               .padding(.bottom, 24)
             } else {
               VStack(spacing: 0) {
-                LibraryView(shelf: shelf, browser: $shelf.browser, open: openEntry) { choose(true) }
+                LibraryView(shelf: shelf, browser: $shelf.browser, width: g.size.width,
+                            open: openEntry) { choose(true) }
               }
-              .padding(.top, 64)
+              .padding(.top, LumaTheme.navHeight)
             }
           }
         }
@@ -884,8 +1000,12 @@ struct Gallery: View {
         } action: { _, isScrolled in
           if scrolled != isScrolled { scrolled = isScrolled }
         }
-        .onChange(of: shelf.report?.ids) { _, ids in
-          if ids != nil { shelf.searching = false }
+        .onChange(of: shelf.searchRequest) { position.scrollTo(edge: .top) }
+        .onChange(of: shelf.browser.query) {
+          if offset.y > 0 { position.scrollTo(edge: .top) }
+        }
+        .onChange(of: shelf.report?.id) { _, id in
+          if id != nil { position.scrollTo(edge: .top) }
         }
         .onChange(of: tab) { position = ScrollPosition(edge: .top) }
         .onAppear {
@@ -910,7 +1030,8 @@ struct Gallery: View {
     .modifier(UndoBar(shelf: shelf))
     .background(LumaTheme.canvas)
     .sheet(item: $shelf.selection) { m in
-      SeriesView(shelf: shelf, show: m, play: play)
+      SeriesView(shelf: shelf, show: m, play: play).focusEffectDisabled()
     }
+    .sheet(isPresented: $shelf.managingFolders) { LibraryFolders(shelf: shelf).focusEffectDisabled() }
   }
 }

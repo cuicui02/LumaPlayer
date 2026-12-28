@@ -5,12 +5,12 @@ struct Inspector: View {
   let movie: Movie
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private let pageTitles = ["画面", "增强", "声画", "信息"]
+  private let pageTitles = ["画面", "增强", "画幅", "声音", "信息"]
 
   func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 12) {
       Text(title)
-        .font(.system(size: 12.5, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(LumaTheme.inkSecondary)
       content()
     }
@@ -33,9 +33,9 @@ struct Inspector: View {
     let modified = abs(value - reset) > 0.001
     return HStack(spacing: 10) {
       Text(label)
-        .font(.system(size: 12.5, weight: .medium))
+        .font(.system(size: 13, weight: .medium))
         .foregroundStyle(LumaTheme.inkPrimary.opacity(0.88))
-        .frame(width: 52, alignment: .leading)
+        .frame(width: 56, alignment: .leading)
 
       CinemaSlider(
         value: value,
@@ -50,7 +50,7 @@ struct Inspector: View {
         apply(reset)
       } label: {
         Text(String(format: step >= 1 ? "%.0f" : "%.2f", value) + suffix)
-          .font(.system(size: 11.5, weight: modified ? .semibold : .medium).monospacedDigit())
+          .font(.system(size: 12, weight: modified ? .semibold : .medium).monospacedDigit())
           .frame(width: 50, alignment: .trailing)
           .foregroundStyle(modified ? LumaTheme.crimsonBright : LumaTheme.inkMuted)
       }
@@ -72,23 +72,31 @@ struct Inspector: View {
   ) -> some View {
     HStack {
       Text(title)
-        .font(.system(size: 12.5, weight: .medium))
+        .font(.system(size: 13, weight: .medium))
         .foregroundStyle(LumaTheme.inkPrimary.opacity(0.88))
         .fixedSize()
       Spacer()
-      Picker(title, selection: Binding(get: { value }, set: set)) {
-        ForEach(entries, id: \.self) { v in Text(name(v)).tag(v) }
+      Menu {
+        Picker(title, selection: Binding(get: { value }, set: set)) {
+          ForEach(entries, id: \.self) { v in Text(name(v)).tag(v) }
+        }
+        .pickerStyle(.inline)
+        .labelsHidden()
+      } label: {
+        // One run of text. A menu label otherwise moves its symbol to the front.
+        (Text(name(value) + "  ").font(.system(size: 13, weight: .medium))
+          + Text(Image(systemName: "chevron.down")).font(.system(size: 9, weight: .bold)))
       }
-      .labelsHidden()
-      .controlSize(.small)
-      .frame(maxWidth: 168)
+      .modifier(CinemaMenuSurface())
+      .accessibilityLabel(title)
+      .accessibilityValue(name(value))
     }
   }
 
   func toggle(_ title: String, _ value: Bool, _ change: @escaping (Bool) -> Void) -> some View {
     Toggle(isOn: Binding(get: { value }, set: change)) {
       Text(title)
-        .font(.system(size: 12.5, weight: .medium))
+        .font(.system(size: 13, weight: .medium))
         .foregroundStyle(LumaTheme.inkPrimary.opacity(0.90))
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -99,7 +107,7 @@ struct Inspector: View {
     Button(action: action) {
       HStack(spacing: 4) {
         Image(systemName: "arrow.counterclockwise")
-          .font(.system(size: 10.5, weight: .semibold))
+          .font(.system(size: 11, weight: .semibold))
         Text(title)
           .font(.system(size: 12, weight: .medium))
       }
@@ -123,7 +131,7 @@ struct Inspector: View {
       HStack(spacing: 8) {
         CinemaBadge(text: p.display.format)
         Image(systemName: "arrow.right")
-          .font(.system(size: 10.5, weight: .semibold))
+          .font(.system(size: 11, weight: .semibold))
           .foregroundStyle(LumaTheme.inkMuted)
         CinemaBadge(text: p.display.output, gold: p.display.enabled)
         Spacer(minLength: 0)
@@ -131,7 +139,7 @@ struct Inspector: View {
 
       toggle("HDR 自动输出", p.hdr, p.setHDR)
       Text(status)
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .padding(.top, -6)
 
@@ -139,7 +147,7 @@ struct Inspector: View {
 
       toggle("硬件解码", p.hardware, p.setHardware).disabled(!p.loaded)
       Text("当前使用  " + (p.stats.first { $0[0] == "解码" }?.last ?? "检测中"))
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .padding(.top, -6)
     }
@@ -189,7 +197,7 @@ struct Inspector: View {
             }
           } label: {
             Text(q.rawValue)
-              .font(.system(size: 12.5, weight: on ? .semibold : .medium))
+              .font(.system(size: 13, weight: on ? .semibold : .medium))
               .foregroundStyle(on ? LumaTheme.canvas : LumaTheme.inkPrimary.opacity(0.88))
               .frame(maxWidth: .infinity, minHeight: 31)
               .background {
@@ -208,7 +216,7 @@ struct Inspector: View {
         }
       }
       Text(detailHint)
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .lineSpacing(2)
         .fixedSize(horizontal: false, vertical: true)
@@ -285,7 +293,7 @@ struct Inspector: View {
     section("声音与均衡") {
       slider("音频延迟", p.sound.delay, -3...3, 0.05, suffix: "s") { v in p.mix { $0.delay = v } }
       Text("正值让声音晚一点播放。")
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .padding(.top, -4)
       Divider().overlay(LumaTheme.hairline)
@@ -325,7 +333,7 @@ struct Inspector: View {
       }
       Divider().overlay(LumaTheme.hairline)
       Text(movie.url.lastPathComponent)
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .textSelection(.enabled)
     }
@@ -348,7 +356,7 @@ struct Inspector: View {
           p.reveal()
         } label: {
           Image(systemName: "xmark")
-            .font(.system(size: 11.5, weight: .bold))
+            .font(.system(size: 12, weight: .bold))
         }
         .buttonStyle(GlassCircleAction(size: 28))
         .help("收起")
@@ -359,7 +367,7 @@ struct Inspector: View {
       .padding(.bottom, 12)
 
       CinemaSegmentedPill(
-        options: Array(0..<4),
+        options: Array(pageTitles.indices),
         selection: $p.page,
         label: { pageTitles[$0] },
         compact: true
@@ -378,6 +386,7 @@ struct Inspector: View {
             detail
           case 2:
             composition
+          case 3:
             audio
           default:
             info
@@ -400,7 +409,7 @@ struct Inspector: View {
               p.comparing ? "返回调整后" : "对比原画",
               systemImage: "circle.lefthalf.filled"
             )
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(p.comparing ? LumaTheme.canvas : LumaTheme.inkPrimary)
             .padding(.horizontal, 13)
             .frame(height: 32)
@@ -423,7 +432,7 @@ struct Inspector: View {
             p.adjust { $0 = Look() }
           } label: {
             Text("全部还原")
-              .font(.system(size: 12.5, weight: .medium))
+              .font(.system(size: 13, weight: .medium))
               .foregroundStyle(LumaTheme.inkSecondary)
               .padding(.horizontal, 11)
               .frame(height: 32)

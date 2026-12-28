@@ -6,19 +6,65 @@ struct Picture: NSViewRepresentable {
   func updateNSView(_ nsView: FilmView, context: Context) {}
 }
 
+// Sits at both ends of the timeline. Click the right one for the time left.
 struct PlayTime: View {
   @ObservedObject var clock: PlayClock
+  let trailing: Bool
+  @AppStorage("showRemaining") private var remaining = false
+
+  // Reserves room for the longest value, so the timeline keeps its length.
+  private var width: CGFloat { clock.duration >= 36000 ? 64 : clock.duration >= 3600 ? 56 : 44 }
 
   var body: some View {
-    HStack(spacing: 4) {
-      Text(stamp(clock.elapsed))
-        .foregroundStyle(LumaTheme.inkPrimary)
-      Text("/")
-        .foregroundStyle(LumaTheme.inkMuted)
-      Text(stamp(clock.duration))
-        .foregroundStyle(LumaTheme.inkSecondary)
+    Group {
+      if trailing {
+        Button {
+          remaining.toggle()
+        } label: {
+          Text(remaining ? "-" + stamp(clock.duration - clock.position) : stamp(clock.duration))
+            .foregroundStyle(LumaTheme.inkSecondary)
+            .frame(width: width, height: 20, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(remaining ? "显示总时长" : "显示剩余时间")
+        .accessibilityLabel(remaining ? "剩余时间" : "总时长")
+      } else {
+        Text(stamp(clock.position))
+          .foregroundStyle(LumaTheme.inkPrimary)
+          .frame(width: width, alignment: .leading)
+          .accessibilityLabel("当前时间 " + stamp(clock.position))
+      }
     }
+    .lineLimit(1)
     .font(.system(size: 12, weight: .medium).monospacedDigit())
+  }
+}
+
+// Title, transport and tools. The transport stays in the middle of the window and only
+// gives way when the tools need the room. The title takes what is left.
+private struct TransportRow: Layout {
+  var gap: CGFloat = 16
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    CGSize(
+      width: proposal.width ?? 690,
+      height: subviews.map { $0.sizeThatFits(.unspecified).height }.max() ?? 0)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    guard subviews.count == 3 else { return }
+    let middle = subviews[1].sizeThatFits(.unspecified)
+    let tools = subviews[2].sizeThatFits(.unspecified)
+    let x = min(bounds.midX - middle.width / 2, bounds.maxX - tools.width - gap - middle.width)
+    subviews[0].place(
+      at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
+      proposal: ProposedViewSize(width: max(0, x - gap - bounds.minX), height: bounds.height))
+    subviews[1].place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+    subviews[2].place(
+      at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
   }
 }
 
@@ -26,24 +72,33 @@ private struct MiniPlayTime: View {
   @ObservedObject var clock: PlayClock
 
   var body: some View {
-    Text(stamp(clock.elapsed))
-      .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+    Text(stamp(clock.position))
+      .font(.system(size: 12, weight: .medium).monospacedDigit())
       .foregroundStyle(LumaTheme.inkSecondary)
   }
 }
 
 struct Timeline: View {
-  @ObservedObject var p: Playback
+  let p: Playback
   @ObservedObject var clock: PlayClock
+  var chapters = [Chapter]()
   @State private var hover: CGFloat?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var active: Bool { hover != nil || p.dragging }
 
+  private func chapter(at time: Double) -> String? {
+    guard chapters.count > 1, let i = chapters.lastIndex(where: { $0.start <= time }) else {
+      return nil
+    }
+    let title = chapters[i].title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return title.isEmpty ? "第 \(i + 1) 章" : title
+  }
+
   var body: some View {
     GeometryReader { g in
       let width = max(1, g.size.width)
-      let ratio = min(1, max(0, p.elapsed / max(0.1, p.duration)))
+      let ratio = min(1, max(0, clock.position / max(0.1, clock.duration)))
       let x = ratio * width
       let trackHeight: CGFloat = active ? 5.5 : 3.5
       let thumbSize: CGFloat = p.dragging ? 14 : (hover != nil ? 12.5 : 9)
@@ -70,6 +125,17 @@ struct Timeline: View {
           )
           .frame(width: x, height: trackHeight)
 
+        // Notches where chapters begin.
+        ForEach(chapters.indices, id: \.self) { i in
+          let start = chapters[i].start / max(0.1, clock.duration)
+          if start > 0.002 && start < 0.998 {
+            Rectangle()
+              .fill(LumaTheme.dockSurface)
+              .frame(width: 2.5, height: trackHeight)
+              .offset(x: start * width - 1.25)
+          }
+        }
+
         Circle()
           .fill(Color.white)
           .frame(width: thumbSize, height: thumbSize)
@@ -84,42 +150,41 @@ struct Timeline: View {
       }
       .gesture(
         DragGesture(minimumDistance: 0)
-          .onChanged { d in
-            p.dragging = true
-            p.elapsed = p.duration * max(0, min(1, d.location.x / width))
-          }
-          .onEnded { d in
-            p.dragging = false
-            p.seek(p.duration * d.location.x / width)
-            p.reveal()
-          }
+          .onChanged { d in p.previewSeek(clock.duration * d.location.x / width) }
+          .onEnded { d in p.commitSeek(clock.duration * d.location.x / width) }
       )
+      .onDisappear { p.dragging = false }
       .overlay(alignment: .top) {
         if let mark = p.dragging ? x : hover {
-          let clampedX = max(48, min(width - 48, mark))
-          Text(stamp(max(0, min(1, mark / width)) * p.duration))
-            .lineLimit(1)
-            .fixedSize()
-            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-            .foregroundStyle(LumaTheme.inkPrimary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background {
-              Capsule()
-                .fill(LumaTheme.surface.opacity(0.95))
-                .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75) }
-                .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
-            }
-            .offset(x: clampedX - width / 2, y: -27)
-            .allowsHitTesting(false)
-            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+          let time = max(0, min(1, mark / width)) * clock.duration
+          let name = chapter(at: time).map { $0.count > 18 ? $0.prefix(18) + "…" : $0 }
+          let half = 40 + CGFloat(name?.count ?? 0) * 6.5
+          let clampedX = max(half, min(width - half, mark))
+          HStack(spacing: 7) {
+            if let name { Text(name).foregroundStyle(LumaTheme.inkSecondary) }
+            Text(stamp(time)).foregroundStyle(LumaTheme.inkPrimary)
+          }
+          .lineLimit(1)
+          .fixedSize()
+          .font(.system(size: 12, weight: .semibold).monospacedDigit())
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4)
+          .background {
+            Capsule()
+              .fill(LumaTheme.surface.opacity(0.95))
+              .overlay { Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75) }
+              .shadow(color: .black.opacity(0.5), radius: 8, y: 3)
+          }
+          .offset(x: clampedX - width / 2, y: -27)
+          .allowsHitTesting(false)
+          .transition(.opacity.combined(with: .scale(scale: 0.92)))
         }
       }
     }
     .frame(height: 20)
     .accessibilityElement()
     .accessibilityLabel("播放进度")
-    .accessibilityValue(stamp(p.elapsed) + "，共 " + stamp(p.duration))
+    .accessibilityValue(stamp(clock.position) + "，共 " + stamp(clock.duration))
     .accessibilityAdjustableAction { p.seek(p.elapsed + ($0 == .increment ? 10 : -10)) }
   }
 }
@@ -147,7 +212,7 @@ private struct ToastView: View {
     HStack(spacing: 9) {
       if let symbol = toast.symbol {
         Image(systemName: symbol)
-          .font(.system(size: 13.5, weight: .semibold))
+          .font(.system(size: 13, weight: .semibold))
           .frame(width: 18)
           .contentTransition(.symbolEffect(.replace))
       }
@@ -180,6 +245,7 @@ private struct ToastView: View {
 
 private struct CinemaVolumeSlider: View {
   let volume: Double
+  var label = "音量"
   let onChange: (Double) -> Void
   @State private var hover = false
   @State private var dragging = false
@@ -221,9 +287,9 @@ private struct CinemaVolumeSlider: View {
       .animation(
         LumaMotion.adaptive(LumaMotion.snappy, reduceMotion: reduceMotion), value: dragging)
     }
-    .frame(width: 74, height: 18)
+    .frame(width: 72, height: 18)
     .accessibilityElement()
-    .accessibilityLabel("音量")
+    .accessibilityLabel(label)
     .accessibilityValue("\(Int(volume))%")
     .accessibilityAdjustableAction { onChange(volume + ($0 == .increment ? 5 : -5)) }
   }
@@ -256,7 +322,7 @@ private struct PopoverOptionRow: View {
         Spacer(minLength: 8)
         if active {
           Image(systemName: "checkmark")
-            .font(.system(size: 11.5, weight: .bold))
+            .font(.system(size: 12, weight: .bold))
             .foregroundStyle(LumaTheme.crimsonBright)
         }
       }
@@ -277,9 +343,66 @@ private struct PopoverOptionRow: View {
   }
 }
 
+private struct EpisodeOption: View {
+  let e: Movie
+  let current: Bool
+  let action: () -> Void
+  @State private var hover = false
+  static let height: CGFloat = 57
+
+  private var status: String {
+    if current { return "正在播放" }
+    if e.watched { return "已看完" }
+    if e.ongoing { return "剩余 " + span(e.duration - e.progress) }
+    return e.duration > 0 ? span(e.duration) : "未观看"
+  }
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 11) {
+        Art(m: e, size: 320)
+          .overlay(alignment: .bottom) {
+            if e.ratio > 0 && !e.watched && !current {
+              ProgressTrack(ratio: e.ratio).frame(height: 3).padding(5)
+            }
+          }
+          .frame(width: 80, height: 45)
+          .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        VStack(alignment: .leading, spacing: 3) {
+          Text(e.number)
+            .font(.system(size: 13, weight: current ? .semibold : .medium))
+            .foregroundStyle(LumaTheme.inkPrimary)
+          Text(status)
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(current ? LumaTheme.crimsonBright : LumaTheme.inkMuted)
+        }
+        .lineLimit(1)
+        Spacer(minLength: 0)
+        if e.watched && !current {
+          Image(systemName: "checkmark")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(LumaTheme.inkMuted)
+        }
+      }
+      .padding(6)
+      .frame(height: Self.height)
+      .background(
+        Color.white.opacity(current ? 0.10 : (hover ? 0.07 : 0)),
+        in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hover = $0 }
+    .animation(.easeOut(duration: 0.12), value: hover)
+    .accessibilityAddTraits(current ? .isSelected : [])
+  }
+}
+
 extension View {
   // Reaches past the content so the popover's arrow has the same color.
-  fileprivate func popoverSurface() -> some View { background(LumaTheme.surface.padding(-80)) }
+  fileprivate func popoverSurface() -> some View {
+    background(LumaTheme.surface.padding(-80)).focusEffectDisabled()
+  }
 }
 
 private struct CastPicker: View {
@@ -287,6 +410,8 @@ private struct CastPicker: View {
   @State private var scan: CastProcess?
   @State private var devices: [CastDevice] = []
   @State private var error: String?
+
+  private var lastUsed: String? { UserDefaults.standard.string(forKey: "castDevice") }
 
   private func refresh() {
     scan?.close()
@@ -297,7 +422,12 @@ private struct CastPicker: View {
     do {
       try search.start { source, event in
         guard scan === source else { return }
-        devices = event.devices ?? []
+        // Devices arrive as they answer. The event without any ends the search.
+        if let found = event.devices {
+          let last = lastUsed
+          devices = found.filter { $0.identity == last } + found.filter { $0.identity != last }
+          return
+        }
         error = event.error
         source.close()
         scan = nil
@@ -314,14 +444,23 @@ private struct CastPicker: View {
         Image(systemName: "tv").foregroundStyle(LumaTheme.crimsonBright)
         Text("原画投屏").font(.system(size: 14, weight: .semibold))
         Spacer()
-        Button(action: refresh) {
-          Label("重新搜索", systemImage: "arrow.clockwise").font(.system(size: 12))
+        if scan != nil {
+          if !devices.isEmpty {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.mini)
+              Text("仍在搜索").font(.system(size: 12)).foregroundStyle(LumaTheme.inkMuted)
+            }
+          }
+        } else {
+          Button(action: refresh) {
+            Label("重新搜索", systemImage: "arrow.clockwise").font(.system(size: 12))
+          }
+          .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
-        .disabled(scan != nil)
       }
+      .frame(height: 18)
       Divider().overlay(LumaTheme.hairline)
-      if scan != nil {
+      if scan != nil && devices.isEmpty {
         HStack(spacing: 9) {
           ProgressView().controlSize(.small)
           Text("正在查找附近的 DLNA 设备…")
@@ -335,16 +474,20 @@ private struct CastPicker: View {
         ScrollView {
           VStack(spacing: 2) {
             ForEach(devices) { device in
-              PopoverOptionRow(title: device.name, subtitle: device.address, active: false) {
+              PopoverOptionRow(
+                title: device.name,
+                subtitle: device.address + (device.identity == lastUsed ? " · 上次使用" : ""),
+                active: false
+              ) {
                 p.startCast(device)
               }
             }
           }
         }
-        .frame(height: min(230, CGFloat(devices.count) * 46))
+        .frame(height: min(230, max(64, CGFloat(devices.count) * 46)))
       }
-      Text("仅投送当前影片。画质、音轨和字幕取决于电视的解码能力。")
-        .font(.system(size: 11.5))
+      Text("画面和声音原样投送。MKV 内封字幕会转成电视能显示的文本。")
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -366,7 +509,8 @@ struct Cinema: View {
 
   func icon(
     _ name: String, _ help: String, key: String? = nil, size: CGFloat = 15.5,
-    active: Bool = false, tint: Color? = nil, _ call: @escaping () -> Void
+    active: Bool = false, tint: Color? = nil, prominent: Bool = false,
+    _ call: @escaping () -> Void
   ) -> some View {
     Button(action: call) {
       Image(systemName: name)
@@ -375,7 +519,10 @@ struct Cinema: View {
         .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
         .animation(LumaMotion.snappy, value: name)
     }
-    .buttonStyle(TransportButtonStyle(isActive: active))
+    .buttonStyle(
+      TransportButtonStyle(
+        width: prominent ? 36 : 32, height: prominent ? 36 : 32, isActive: active,
+        prominent: prominent))
     .help(key.map { help + "（" + $0 + "）" } ?? help)
     .accessibilityLabel(help)
   }
@@ -393,7 +540,7 @@ struct Cinema: View {
   var speedPanel: some View {
     VStack(alignment: .leading, spacing: 4) {
       Text("播放速度")
-        .font(.system(size: 13.5, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(LumaTheme.inkPrimary)
         .padding(.horizontal, 6)
         .padding(.bottom, 4)
@@ -415,7 +562,7 @@ struct Cinema: View {
           )
         )
         .toggleStyle(CinemaSwitchStyle())
-        .font(.system(size: 12.5))
+        .font(.system(size: 13))
         .padding(.horizontal, 6)
       }
     }
@@ -443,7 +590,7 @@ struct Cinema: View {
   var settings: some View {
     VStack(alignment: .leading, spacing: 10) {
       Text("播放偏好")
-        .font(.system(size: 13.5, weight: .semibold))
+        .font(.system(size: 13, weight: .semibold))
         .foregroundStyle(LumaTheme.inkPrimary)
 
       VStack(spacing: 8) {
@@ -458,7 +605,7 @@ struct Cinema: View {
           p.undo()
         } label: {
           Label("撤回上次自动跳过", systemImage: "arrow.uturn.backward")
-            .font(.system(size: 12.5, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(LumaTheme.crimsonBright)
         }
         .buttonStyle(.plain)
@@ -467,7 +614,7 @@ struct Cinema: View {
       Divider().overlay(LumaTheme.hairline)
 
       Text(m.url.lastPathComponent)
-        .font(.system(size: 11.5))
+        .font(.system(size: 12))
         .foregroundStyle(LumaTheme.inkMuted)
         .lineLimit(3)
         .textSelection(.enabled)
@@ -494,7 +641,7 @@ struct Cinema: View {
 
         if p.audio.isEmpty {
           Text("无可用音轨")
-            .font(.system(size: 12.5))
+            .font(.system(size: 13))
             .foregroundStyle(LumaTheme.inkMuted)
             .padding(.horizontal, 8)
         }
@@ -529,96 +676,59 @@ struct Cinema: View {
 
   var episodes: some View {
     let list = shelf.episodes(m)
-    func status(_ e: Movie) -> String? {
-      if e.id == m.id { return "正在播放" }
-      return e.watched ? "已看完" : (e.ongoing ? "观看至 " + stamp(e.progress) : nil)
-    }
-    let height = list.reduce(60) { $0 + PopoverOptionRow.height(status($1)) + 4 }
     return ScrollViewReader { reader in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 4) {
-          Text(m.title)
-            .font(.system(size: 14, weight: .bold))
-            .foregroundStyle(LumaTheme.inkPrimary)
-            .lineLimit(1)
-            .frame(height: 24)
-            .padding(.horizontal, 10)
+          HStack(spacing: 8) {
+            Text(m.title)
+              .font(.system(size: 14, weight: .bold))
+              .foregroundStyle(LumaTheme.inkPrimary)
+              .lineLimit(1)
+            Text("\(list.count) 集")
+              .font(.system(size: 12, weight: .medium))
+              .foregroundStyle(LumaTheme.inkMuted)
+          }
+          .frame(height: 26)
+          .padding(.horizontal, 8)
 
           ForEach(list) { e in
-            PopoverOptionRow(title: e.number, subtitle: status(e), active: m.id == e.id) {
+            EpisodeOption(e: e, current: m.id == e.id) {
               p.popup = nil
-              if e.id != m.id { p.start(e) }
+              if e.id != m.id { p.switchEpisode(e) }
             }
           }
         }
-        .padding(14)
+        .padding(12)
       }
       .onAppear { reader.scrollTo(m.id, anchor: .center) }
     }
-    .frame(width: 256, height: min(340, height))
+    .frame(width: 304, height: min(388, CGFloat(list.count) * (EpisodeOption.height + 4) + 50))
     .popoverSurface()
   }
 
   // Separates volume and speed, content, and window controls.
   private func gap(_ w: CGFloat) -> some View {
-    Color.clear.frame(width: w > 920 ? 10 : 3, height: 1)
+    Color.clear.frame(width: w > 920 ? 6 : 0, height: 1)
   }
 
   func bar(_ w: CGFloat) -> some View {
     VStack(spacing: 1) {
-      Timeline(p: p, clock: p.clock)
-        .allowsHitTesting(p.cast == nil || p.castReady)
+      HStack(spacing: 8) {
+        PlayTime(clock: p.clock, trailing: false)
+        Timeline(p: p, clock: p.clock, chapters: p.chapters)
+          .allowsHitTesting(p.cast == nil || p.castReady)
+        PlayTime(clock: p.clock, trailing: true)
+      }
 
-      HStack(spacing: w > 920 ? 8 : 5) {
-        icon("chevron.left", "返回片库", key: "⌘L", size: 15, p.back)
-
-        icon(
-          p.paused ? "play.fill" : "pause.fill",
-          p.paused ? "播放" : "暂停",
-          key: "空格",
-          size: 17.5,
-          p.toggle
-        )
-        .disabled(p.cast != nil && !p.castReady)
-
-        if w > 955 && (p.cast == nil || p.castReady) {
-          icon("gobackward.10", "后退 10 秒", size: 15) { p.seek(p.elapsed - 10) }
-          icon("goforward.10", "前进 10 秒", size: 15) { p.seek(p.elapsed + 10) }
-        }
-
-        if let next = p.next, p.cast == nil {
-          icon("forward.end.fill", "下一集", size: 14.5) { p.start(next) }
-        }
-
-        PlayTime(clock: p.clock)
-          .padding(.leading, 6)
-
-        Spacer(minLength: 8)
-
-        if w > 840 {
-          HStack(spacing: 8) {
-            Text(m.label)
-              .lineLimit(1)
-              .help(m.label)
-              .font(.system(size: 13, weight: .medium))
-              .foregroundStyle(LumaTheme.inkSecondary)
-            if p.display.enabled && p.cast == nil {
-              CinemaBadge(text: "HDR", gold: true)
-            }
+      TransportRow {
+        nowPlaying
+        transportButtons(w)
+        HStack(spacing: 4) {
+          if let session = p.cast {
+            castControls(session, w)
+          } else {
+            localControls(w)
           }
-          Spacer(minLength: 8)
-        }
-
-        if let session = p.cast {
-          Label(session.device.name, systemImage: "tv.fill")
-            .lineLimit(1)
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(LumaTheme.crimsonBright)
-          Button(p.castReady ? "停止投屏并切回本机" : "取消连接") { p.finishCast() }
-            .controlSize(.regular)
-            .fixedSize()
-        } else {
-          localControls(w)
         }
       }
       .frame(height: 36)
@@ -629,6 +739,111 @@ struct Cinema: View {
     .background(barBackground)
   }
 
+  private var nowPlaying: some View {
+    HStack(spacing: 6) {
+      icon("chevron.left", "返回片库", key: "⌘L", size: 15, p.back)
+
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 7) {
+          Text(m.title)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(LumaTheme.inkPrimary)
+          if p.display.enabled && p.cast == nil {
+            CinemaBadge(text: "HDR", gold: true).fixedSize()
+          }
+        }
+        if m.series {
+          Text(m.number)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(LumaTheme.inkSecondary)
+        }
+      }
+      .lineLimit(1)
+      .help(m.label)
+      .accessibilityElement(children: .combine)
+
+      if m.demo == nil {
+        let fav = shelf.current(m).favorite
+        icon(
+          fav ? "heart.fill" : "heart", fav ? "取消收藏" : "收藏", size: 14,
+          tint: fav ? LumaTheme.crimsonBright : LumaTheme.inkSecondary
+        ) {
+          shelf.edit(m) { $0.favorite.toggle() }
+        }
+      }
+    }
+  }
+
+  // Symmetric around the play button, so it never moves between films.
+  private func transportButtons(_ w: CGFloat) -> some View {
+    let ready = p.cast == nil || p.castReady
+    let episodes = m.series
+    let skips = !episodes || w > 800
+    return HStack(spacing: 6) {
+      if episodes {
+        icon("backward.end.fill", "上一集", size: 14) { if let e = p.previous { p.switchEpisode(e) } }
+          .disabled(p.previous == nil)
+      }
+      if skips {
+        icon("gobackward.10", "后退 10 秒", size: 16) { p.seek(p.elapsed - 10) }
+          .disabled(!ready)
+      }
+      icon(
+        p.paused ? "play.fill" : "pause.fill", p.paused ? "播放" : "暂停", key: "空格", size: 17,
+        prominent: true, p.toggle
+      )
+      .disabled(!ready)
+      if skips {
+        icon("goforward.10", "前进 10 秒", size: 16) { p.seek(p.elapsed + 10) }
+          .disabled(!ready)
+      }
+      if episodes {
+        icon("forward.end.fill", "下一集", size: 14) { if let e = p.next { p.switchEpisode(e) } }
+          .disabled(p.next == nil)
+      }
+    }
+  }
+
+  @ViewBuilder private func castControls(_ session: CastSession, _ w: CGFloat) -> some View {
+    if p.castReady, let level = p.castLevel {
+      let silent = level.muted || level.value == 0
+      icon(
+        silent ? "speaker.slash.fill" : "speaker.wave.2.fill",
+        level.muted ? "取消电视静音" : "电视静音", key: "M", size: 14, p.muteTV)
+      if w >= 920 {
+        CinemaVolumeSlider(
+          volume: level.muted ? 0 : Double(level.value) * 100 / Double(level.max), label: "电视音量"
+        ) { p.setTVVolume($0 * Double(level.max) / 100) }
+        .help("电视音量 \(level.value)")
+        .padding(.trailing, 4)
+      }
+    }
+    if m.series {
+      icon("rectangle.stack", "选集", size: 15, active: p.popup == "episodes") {
+        p.popup = "episodes"
+      }
+      .popover(isPresented: pop("episodes"), arrowEdge: .top) { episodes }
+    }
+    Label(session.device.name, systemImage: "tv.fill")
+      .lineLimit(1)
+      .truncationMode(.tail)
+      .font(.system(size: 13, weight: .medium))
+      .foregroundStyle(LumaTheme.crimsonBright)
+      .frame(maxWidth: 150)
+      .padding(.horizontal, 6)
+    Button(p.castReady ? (w >= 1000 ? "停止投屏并切回本机" : "停止投屏") : "取消连接") {
+      p.finishCast()
+    }
+    .controlSize(.regular)
+    .fixedSize()
+    .help(p.castReady ? "停止投屏并切回本机（⇧⌘C）" : "取消连接（⇧⌘C）")
+  }
+
+  private var castTitle: String {
+    if !p.castReady { return "正在连接" }
+    return p.castTrouble ?? (p.paused ? "已暂停" : "正在投屏")
+  }
+
   @ViewBuilder private func localControls(_ w: CGFloat) -> some View {
     icon(
       p.volume == 0
@@ -636,35 +851,33 @@ struct Cinema: View {
         : (p.volume < 45 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"),
       p.volume == 0 ? "恢复音量" : "静音",
       key: "M",
-      size: 14.5,
+      size: 14,
       p.mute
     )
 
-    if w >= 900 {
+    if w >= 1100 {
       CinemaVolumeSlider(volume: p.volume, onChange: p.setVolume)
         .padding(.trailing, 4)
     }
+
+    gap(w)
 
     Button {
       p.popup = "speed"
     } label: {
       Text(String(format: "%g×", p.speed))
-        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+        .font(.system(size: 13, weight: .semibold).monospacedDigit())
         .foregroundStyle(p.speed != 1.0 ? LumaTheme.crimsonBright : LumaTheme.inkPrimary)
-        .padding(.horizontal, 7)
     }
-    .buttonStyle(TransportButtonStyle(width: 40, height: 30, isActive: p.speed != 1.0))
+    .buttonStyle(TransportButtonStyle(width: 42, height: 32, isActive: p.speed != 1.0))
     .popover(isPresented: pop("speed"), arrowEdge: .top) { speedPanel }
     .help("播放速度（[ 和 ] 调整，\\ 恢复）")
     .accessibilityLabel("播放速度")
 
-    gap(w)
-
-    icon("tv", "DLNA 原画投屏", key: "⇧⌘C", size: 15, active: p.popup == "cast") {
-      p.popup = "cast"
+    icon("captions.bubble", "音轨与字幕", size: 15, active: p.popup == "tracks") {
+      p.popup = "tracks"
     }
-    .disabled(!p.loaded)
-    .popover(isPresented: pop("cast"), arrowEdge: .top) { CastPicker(p: p) }
+    .popover(isPresented: pop("tracks"), arrowEdge: .top) { tracks }
 
     if m.series {
       icon("rectangle.stack", "选集", size: 15, active: p.popup == "episodes") {
@@ -672,25 +885,6 @@ struct Cinema: View {
       }
       .popover(isPresented: pop("episodes"), arrowEdge: .top) { episodes }
     }
-
-    if m.demo == nil {
-      let fav = shelf.current(m).favorite
-      icon(
-        fav ? "heart.fill" : "heart",
-        fav ? "取消收藏" : "收藏",
-        size: 15,
-        tint: fav ? LumaTheme.crimsonBright : LumaTheme.inkPrimary
-      ) {
-        shelf.edit(m) { $0.favorite.toggle() }
-      }
-    }
-
-    icon("captions.bubble", "音轨与字幕", size: 15, active: p.popup == "tracks") {
-      p.popup = "tracks"
-    }
-    .popover(isPresented: pop("tracks"), arrowEdge: .top) { tracks }
-
-    gap(w)
 
     icon("slider.horizontal.3", "画面与声音设置", key: "⌘,", size: 15, active: p.panel) {
       withAnimation(LumaMotion.adaptive(LumaMotion.panel, reduceMotion: reduceMotion)) {
@@ -700,19 +894,27 @@ struct Cinema: View {
       p.reveal()
     }
 
-    if !p.fullscreen {
-      icon("pip.enter", "迷你置顶窗口", key: "⌘P", size: 15, p.floatWindow)
-    }
-
     icon("gearshape", "播放和连播", size: 15, active: p.popup == "settings") {
       p.popup = "settings"
     }
     .popover(isPresented: pop("settings"), arrowEdge: .top) { settings }
 
+    gap(w)
+
+    icon("tv", "DLNA 原画投屏", key: "⇧⌘C", size: 15, active: p.popup == "cast") {
+      p.popup = "cast"
+    }
+    .disabled(!p.loaded)
+    .popover(isPresented: pop("cast"), arrowEdge: .top) { CastPicker(p: p) }
+
+    if !p.fullscreen {
+      icon("pip.enter", "迷你置顶窗口", key: "⌘P", size: 15, p.floatWindow)
+    }
+
     icon(
       p.fullscreen
         ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-      p.fullscreen ? "退出全屏" : "全屏", key: "F", size: 14.5
+      p.fullscreen ? "退出全屏" : "全屏", key: "F", size: 14
     ) {
       p.window?.toggleFullScreen(nil)
     }
@@ -747,7 +949,7 @@ struct Cinema: View {
     if p.normalFrame != nil {
       HStack(spacing: 10) {
         icon(p.paused ? "play.fill" : "pause.fill", "播放或暂停", size: 14, p.toggle)
-        Timeline(p: p, clock: p.clock)
+        Timeline(p: p, clock: p.clock, chapters: p.chapters)
         MiniPlayTime(clock: p.clock)
         icon("pip.exit", "返回普通窗口", size: 14, p.floatWindow)
       }
@@ -777,19 +979,20 @@ struct Cinema: View {
               ZStack {
                 Color.black.opacity(0.78)
                 VStack(spacing: 13) {
-                  if p.castReady {
+                  if p.castReady && p.castTrouble == nil {
                     Image(systemName: "tv.fill")
                       .font(.system(size: 36))
                       .foregroundStyle(LumaTheme.crimsonBright)
                   } else {
                     ProgressView().controlSize(.large)
                   }
-                  Text((p.castReady ? (p.paused ? "已暂停 · " : "正在投屏 · ") : "正在连接 · ")
-                       + session.device.name)
+                  Text(castTitle + " · " + session.device.name)
                     .font(.system(size: 21, weight: .semibold))
                     .lineLimit(2)
                   Text(m.label).lineLimit(1)
-                  Text("DLNA 原画直投　·　音量、音轨和字幕请在电视上调整")
+                  Text(
+                    "DLNA 原画直投　·　" + (p.castLevel == nil ? "音量、" : "")
+                      + "音轨和字幕请在电视上调整")
                     .font(.system(size: 12))
                     .foregroundStyle(LumaTheme.inkSecondary)
                 }
@@ -879,6 +1082,12 @@ struct Root: View {
     .animation(LumaMotion.adaptive(LumaMotion.snappy, reduceMotion: reduceMotion), value: dropping)
     .ignoresSafeArea()
     .preferredColorScheme(.dark)
+    // macOS rings the first control of every window when keyboard navigation is on.
+    // Sheets and popovers are windows of their own, so each turns it off too.
+    .focusEffectDisabled()
+    .sheet(isPresented: $shelf.showingShortcuts) {
+      ShortcutGuide().preferredColorScheme(.dark).focusEffectDisabled()
+    }
     .onDrop(of: ["public.file-url"], isTargeted: $dropping) { items in
       let batch = DispatchGroup()
       var files = [URL]()
@@ -895,6 +1104,17 @@ struct Root: View {
       }
       batch.notify(queue: .main) { shelf.add(files, play: p.start) }
       return true
+    }
+    .alert(
+      "找不到影片",
+      isPresented: Binding(get: { shelf.missingMovie != nil }, set: { if !$0 { shelf.missingMovie = nil } }),
+      presenting: shelf.missingMovie
+    ) { movie in
+      Button("重新定位文件夹…") { shelf.chooseLocation(for: movie, directory: true, play: p.start) }
+      Button("选择视频文件…") { shelf.chooseLocation(for: movie, directory: false, play: p.start) }
+      Button("取消", role: .cancel) {}
+    } message: { movie in
+      Text("「\(movie.fileName)」可能已移动或磁盘未连接。选择新的文件夹可一次找回同目录中的视频，保留进度和收藏。\n\n原位置 \(movie.folder)")
     }
     .alert(
       "LUMA",
