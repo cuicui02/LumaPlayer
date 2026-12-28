@@ -5,7 +5,13 @@
 为 Apple Silicon 打造的本地视频播放器，支持 HDR、剧集管理和 DLNA 原画投屏。</p>
 
 <p align="center">
-  <a href="https://github.com/cuicui02/LumaPlayer/releases">2.5.0 发布说明</a> ·
+  <strong><a href="https://github.com/cuicui02/LumaPlayer/releases/download/v2.5.0/Luma-2.5.0-arm64.dmg">下载 Luma 2.5.0 for Mac（DMG · 33 MB）</a></strong><br>
+  Apple Silicon · macOS 15 或更高版本
+</p>
+
+<p align="center">
+  <a href="#安装与校验">安装与校验</a> ·
+  <a href="https://github.com/cuicui02/LumaPlayer/releases/tag/v2.5.0">发布说明</a> ·
   <a href="#从源码运行">从源码运行</a> ·
   <a href="GUIDE.md">使用指南</a> ·
   <a href="https://github.com/cuicui02/LumaPlayer/issues">反馈问题</a>
@@ -46,9 +52,30 @@
 
 按 <kbd>⌘</kbd> <kbd>,</kbd> 打开侧栏。看夜景时可试试「电影」预设，减轻天空中的色带。点击「对比原画」查看差异。HDR 与 SDR 各自记住调色设置，换片时不用反复调回去。[六种画质预设](GUIDE.md#画面与声音)
 
+## 安装与校验
+
+打开 [Luma 2.5.0 安装包](https://github.com/cuicui02/LumaPlayer/releases/download/v2.5.0/Luma-2.5.0-arm64.dmg)，把 **Luma** 拖到「应用程序」，然后从那里启动。播放组件已内置，无需另装 IINA、Xcode 或 Go。
+
+应用仅在本机签名，未经 Apple 公证。首次打开时，macOS 可能会拦截。请先确认下载来源并校验文件，再查看 [Apple 的安全提示说明](https://support.apple.com/zh-cn/102445)。
+
+<details>
+<summary>校验安装包 · 2.5.0（构建 14）</summary>
+
+将 [SHA-256 校验文件](https://github.com/cuicui02/LumaPlayer/releases/download/v2.5.0/Luma-2.5.0-arm64.dmg.sha256) 与 DMG 存到同一文件夹，在该目录打开终端运行以下命令。
+
+```sh
+shasum -a 256 -c Luma-2.5.0-arm64.dmg.sha256
+```
+
+显示 `Luma-2.5.0-arm64.dmg: OK` 表示校验通过。
+
+[本版源码](https://github.com/cuicui02/LumaPlayer/tree/v2.5.0) · [播放库源码清单与构建脚本](https://github.com/iina/deps-buildscripts/tree/253bbaab26b0404a954d3caf70423c24245165e5)
+
+</details>
+
 ## 从源码运行
 
-本次发布提供源码。需要 **Apple Silicon Mac、macOS 15 或更高版本、Xcode、Go 1.26**（工具链 1.26.12），以及安装在 `/Applications/IINA.app` 的 [IINA 1.5.2](https://github.com/iina/iina/releases/tag/v1.5.2)。
+自行构建需要 **Apple Silicon Mac、macOS 15 或更高版本、Xcode、Go 1.26**（工具链 1.26.12），以及安装在 `/Applications/IINA.app` 的 [IINA 1.5.2](https://github.com/iina/iina/releases/tag/v1.5.2)。
 
 在空目录中执行以下命令。构建脚本会将 IINA 的播放库打包到仓库上一级的 `Luma.app`，请避开已有同名应用的目录。
 
